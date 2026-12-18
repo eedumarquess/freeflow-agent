@@ -20,6 +20,7 @@ from featureflow.contracts import validate_change_request
 from featureflow.fs_ops import apply_patch, configure_run_logging, inspect_patch_limits
 from featureflow.git_ops import ensure_agent_branch, get_changed_files, get_current_diff, get_status_porcelain
 from featureflow.llm.service import generate_plan, generate_proposed_steps
+from featureflow.quality import run_quality_checks
 from featureflow.shell import is_command_allowed, run_command
 from featureflow.storage import (
     STATUS_FAILED,
@@ -495,6 +496,7 @@ def run_tests_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     state.status_meta.last_node = "RUN_TESTS"
     state.status_meta.stage = "tests_running"
     state.status = STATUS_TESTS_RUNNING
+    state.quality = {}
     _persist_state(state, ctx)
 
     allowed_commands = get_allowed_commands(ctx.cfg)
@@ -565,7 +567,9 @@ def diagnose_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     state.status_meta.stage = "diagnosed"
 
     failures: list[str] = []
-    for line in state.tests.last_stdout.splitlines():
+    if state.quality.get("blocking_failed"):
+        failures = list(state.quality.get("failure_lines") or ["Blocking quality check failed."])
+    for line in ([] if failures else state.tests.last_stdout.splitlines()):
         if "FAILED" in line or "ERROR" in line:
             failures.append(line.strip())
     if not failures and state.tests.last_stderr:
@@ -605,6 +609,35 @@ def fix_loop_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     return state.model_dump()
 
 
+def quality_checks_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
+    state = _load_state(data, ctx)
+    state.status_meta.last_node = "QUALITY_CHECKS"
+    state.status_meta.stage = "quality_checks"
+
+    timeout_seconds = int(ctx.cfg.get("runs", {}).get("timeout_seconds", 600))
+    report = run_quality_checks(
+        ctx.repo_root,
+        _changed_files_for_selection(state, ctx),
+        ctx.cfg,
+        timeout_seconds=timeout_seconds,
+    )
+    state.quality = {**report.to_dict(), "failure_lines": report.failure_lines()}
+    if report.results:
+        _append_markdown(Path(state.artifacts.run_report_path), "Node QUALITY_CHECKS", report.to_markdown())
+
+    if report.blocking_failed:
+        state.status = STATUS_TESTS_FAILED
+        state.status_meta.message = "Blocking quality checks failed."
+    else:
+        state.status = STATUS_TESTS_PASSED
+        failed = [r.plugin for r in report.results if r.status == "failed"]
+        if failed:
+            note = f"Quality warnings (non-blocking): {', '.join(failed)} reported findings."
+            state.risk.notes = sorted(set([*state.risk.notes, note]))
+    _persist_state(state, ctx)
+    return state.model_dump()
+
+
 def regression_risk_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     state = _load_state(data, ctx)
     state.status_meta.last_node = "REGRESSION_RISK"
@@ -618,6 +651,7 @@ def regression_risk_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, An
         except RuntimeError:
             impacted = []
     impacted = sorted(set(impacted))
+    carried_notes = [note for note in state.risk.notes if note.startswith("Quality warnings")]
     state.risk.impacted_paths = impacted
     if not impacted:
         state.risk.regression_level = "low"
@@ -628,7 +662,11 @@ def regression_risk_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, An
     else:
         state.risk.regression_level = "high"
         state.risk.notes = ["Multiple files changed; broad regression surface."]
-    state.risk.suggested_tests = ["python -m pytest -q"]
+    state.risk.notes = [*state.risk.notes, *carried_notes]
+    selected = state.tests.selection.get("tests") if state.tests.selection.get("mode") == "affected" else None
+    state.risk.suggested_tests = (
+        [f"python -m pytest -q {' '.join(selected)}", "python -m pytest -q"] if selected else ["python -m pytest -q"]
+    )
 
     _append_markdown(
         Path(state.artifacts.risk_report_path),
@@ -638,6 +676,7 @@ def regression_risk_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, An
                 f"- Level: {state.risk.regression_level}",
                 f"- Impacted paths: {', '.join(state.risk.impacted_paths) or '(none)'}",
                 f"- Suggested tests: {', '.join(state.risk.suggested_tests)}",
+                *[f"- Note: {note}" for note in state.risk.notes],
             ]
         ),
     )
@@ -797,6 +836,7 @@ def get_node_handlers(ctx: NodeContext) -> dict[str, Any]:
         "RUN_TESTS": lambda data: run_tests_node(data, ctx),
         "DIAGNOSE": lambda data: diagnose_node(data, ctx),
         "FIX_LOOP": lambda data: fix_loop_node(data, ctx),
+        "QUALITY_CHECKS": lambda data: quality_checks_node(data, ctx),
         "REGRESSION_RISK": lambda data: regression_risk_node(data, ctx),
         "REVIEW": lambda data: review_node(data, ctx),
         "FINALIZE": lambda data: finalize_node(data, ctx),

@@ -114,6 +114,7 @@ class RunGraphState(BaseModel):
     status_meta: StatusMeta = Field(default_factory=StatusMeta)
     loop_iters: int = 0
     commands: list[dict[str, Any]] = Field(default_factory=list)
+    quality: dict[str, Any] = Field(default_factory=dict)
     artifacts: ArtifactState = Field(default_factory=ArtifactState)
 
 
@@ -203,6 +204,7 @@ def build_graph_state(
         status_meta=StatusMeta.model_validate(status_meta_raw),
         loop_iters=loop_iters,
         commands=commands,
+        quality=run_data.get("quality") if isinstance(run_data.get("quality"), dict) else {},
         artifacts=ArtifactState.model_validate(artifacts_raw) if artifacts_raw else _artifact_paths(outputs_dir, run_id),
     )
     return state
@@ -224,6 +226,7 @@ def merge_state_into_run_data(state: RunGraphState, run_data: dict[str, Any]) ->
         "approved": state.approvals.approved,
     }
     merged["artifacts"] = state.artifacts.model_dump()
+    merged["quality"] = state.quality
 
     if state.approvals.approvals_log:
         merged["approvals"] = state.approvals.approvals_log

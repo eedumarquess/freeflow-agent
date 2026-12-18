@@ -9,6 +9,14 @@ tests:
   # (static import map; falls back to the full suite when config files change or nothing maps)
   selection: "all"
   command: ["python", "-m", "pytest", "-q"]
+quality:
+  # Plugins run after tests pass: ruff (lint) and/or mypy (types). Missing tools are skipped.
+  plugins: []            # e.g. ["ruff", "mypy"]
+  scope: "changed"       # changed: only changed .py files | all: whole repo
+  blocking: false        # true: findings send the run back to DIAGNOSE/FIX_LOOP
+  max_findings: 50
+  # commands:            # optional overrides (must also be in allowed_command_prefixes)
+  #   ruff: ["python", "-m", "ruff", "check", "--output-format=concise"]
 security:
   allowed_commands:
     - ["pytest", "-q"]
@@ -19,6 +27,8 @@ security:
   # Needed by tests.selection=affected and by quality plugins on changed files.
   allowed_command_prefixes:
     - ["python", "-m", "pytest", "-q"]
+    - ["ruff", "check", "--output-format=concise"]
+    - ["python", "-m", "mypy", "--follow-imports=silent"]
   allowed_write_roots:
     - "featureflow"
     - "tests"

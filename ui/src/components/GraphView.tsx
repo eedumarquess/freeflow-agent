@@ -70,6 +70,7 @@ const GRID_ORDER: string[] = [
   "RUN_TESTS",
   "DIAGNOSE",
   "FIX_LOOP",
+  "QUALITY_CHECKS",
   "REGRESSION_RISK",
   "REVIEW",
   "FINALIZE",
@@ -103,7 +104,8 @@ export function GraphView({ nodes }: GraphViewProps): JSX.Element {
         {GRID_ORDER.map((id, index) => {
           const node = nodeMap.get(id);
           const hasNext = index < GRID_ORDER.length - 1;
-          const isLastRow = index >= 9;
+          // 3 cells per row; a trailing row of 2 spreads across the full width.
+          const isLastRow = GRID_ORDER.length % 3 === 2 && index >= GRID_ORDER.length - 2;
           if (!node)
             return (
               <div
