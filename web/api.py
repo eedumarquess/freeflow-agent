@@ -54,6 +54,7 @@ class ApproveRequest(BaseModel):
 
 class CreateRunRequest(BaseModel):
     story: str
+    mode: Literal["cheap", "standard", "premium"] | None = None
 
 
 def _runs_dir() -> Path:
@@ -214,8 +215,11 @@ def create_run(payload: CreateRunRequest) -> dict[str, Any]:
     runs_path, outputs_dir, allowed_roots = _runs_dir_from_config()
     run_id = generate_run_id()
 
+    inputs: dict[str, str] = {"story": story}
+    if payload.mode:
+        inputs["mode"] = payload.mode
     try:
-        init_run(run_id, {"story": story}, outputs_dir, allowed_roots)
+        init_run(run_id, inputs, outputs_dir, allowed_roots)
     except FileExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 

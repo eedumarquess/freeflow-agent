@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Link, useNavigate } from "react-router-dom";
 
-import { createRun, listRuns } from "../lib/api";
+import { createRun, listRuns, type LlmMode } from "../lib/api";
 import { StatusBadge } from "../components/StatusBadge";
 import type { RunData } from "../types";
 
@@ -23,6 +23,7 @@ export function DashboardPage(): JSX.Element {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [newRunStory, setNewRunStory] = useState("");
+  const [newRunMode, setNewRunMode] = useState<LlmMode | "">("");
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState("");
 
@@ -65,7 +66,7 @@ export function DashboardPage(): JSX.Element {
     }
     setCreating(true);
     setCreateError("");
-    createRun(story)
+    createRun(story, newRunMode || undefined)
       .then((run) => {
         setNewRunStory("");
         refreshRuns();
@@ -103,6 +104,18 @@ export function DashboardPage(): JSX.Element {
           rows={3}
           disabled={creating}
         />
+        <label htmlFor="new-run-mode">Modo de LLM</label>
+        <select
+          id="new-run-mode"
+          value={newRunMode}
+          onChange={(e) => setNewRunMode(e.target.value as LlmMode | "")}
+          disabled={creating}
+        >
+          <option value="">Padrão do featureflow.yaml</option>
+          <option value="cheap">Barato: só o plano usa LLM</option>
+          <option value="standard">Padrão: plano + proposta</option>
+          <option value="premium">Caro: + diagnóstico e revisão</option>
+        </select>
         {createError && <p className="error">{createError}</p>}
         <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.5rem" }}>
           <button

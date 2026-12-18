@@ -23,11 +23,13 @@ export async function listRuns(): Promise<RunData[]> {
   return parseResponse<RunData[]>(response);
 }
 
-export async function createRun(story: string): Promise<RunData> {
+export type LlmMode = "cheap" | "standard" | "premium";
+
+export async function createRun(story: string, mode?: LlmMode): Promise<RunData> {
   const response = await fetch(`${API_BASE}/runs`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ story: story.trim() }),
+    body: JSON.stringify(mode ? { story: story.trim(), mode } : { story: story.trim() }),
   });
   const body = await parseResponse<{ run: RunData }>(response);
   return body.run;

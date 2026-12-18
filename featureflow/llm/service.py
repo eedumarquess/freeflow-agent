@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from featureflow.config import SUPPORTED_LLM_PROVIDERS, get_llm_config
 
-from .models import PlannerOutput, ProposerOutput
+from .models import DiagnosisOutput, PlannerOutput, ProposerOutput, ReviewOutput
 
 
 class LLMServiceError(RuntimeError):
@@ -269,3 +269,50 @@ def generate_proposed_steps(
         return ProposerOutput.model_validate(raw)
     except ValidationError as exc:
         raise LLMServiceError(f"Proposer response validation failed: {exc}") from exc
+
+
+def generate_diagnosis(
+    story: str,
+    failures: list[str],
+    test_output: str,
+    change_request_md: str,
+    applied_files: list[str],
+    cfg: dict[str, Any],
+) -> DiagnosisOutput:
+    llm_cfg = get_llm_config(cfg)
+    max_chars = int(llm_cfg["max_diff_chars"])
+    # Keep the tail of the output: pytest prints the failure summary last.
+    tail = str(test_output or "")[-max_chars:]
+    input_payload = {
+        "story": story,
+        "failures": [str(item) for item in failures][:50],
+        "test_output": tail,
+        "change_request_md": _truncate_text(change_request_md, int(llm_cfg["max_key_file_chars"])),
+        "applied_files": [str(item) for item in applied_files],
+    }
+    raw = _invoke_llm("diagnoser.md", input_payload, cfg)
+    try:
+        return DiagnosisOutput.model_validate(raw)
+    except ValidationError as exc:
+        raise LLMServiceError(f"Diagnosis response validation failed: {exc}") from exc
+
+
+def generate_review(
+    story: str,
+    change_request_md: str,
+    diff: str,
+    test_summary: str,
+    cfg: dict[str, Any],
+) -> ReviewOutput:
+    llm_cfg = get_llm_config(cfg)
+    input_payload = {
+        "story": story,
+        "change_request_md": _truncate_text(change_request_md, int(llm_cfg["max_key_file_chars"])),
+        "diff": _truncate_text(diff, int(llm_cfg["max_diff_chars"])),
+        "test_summary": _truncate_text(test_summary, 2000),
+    }
+    raw = _invoke_llm("reviewer.md", input_payload, cfg)
+    try:
+        return ReviewOutput.model_validate(raw)
+    except ValidationError as exc:
+        raise LLMServiceError(f"Review response validation failed: {exc}") from exc

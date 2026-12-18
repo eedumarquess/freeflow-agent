@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -53,5 +53,25 @@ describe("DashboardPage", () => {
     expect(screen.getByText("12.50s")).toBeInTheDocument();
     const link = screen.getByRole("link", { name: "run-newer" });
     expect(link).toHaveAttribute("href", "/runs/run-newer");
+  });
+
+  it("sends the selected LLM mode when creating a run", async () => {
+    vi.mocked(api.listRuns).mockResolvedValue([]);
+    vi.mocked(api.createRun).mockResolvedValue({
+      run_id: "run-new",
+      status: "WAITING_APPROVAL_PLAN",
+    } as Awaited<ReturnType<typeof api.createRun>>);
+
+    render(
+      <MemoryRouter>
+        <DashboardPage />
+      </MemoryRouter>,
+    );
+
+    fireEvent.change(screen.getByLabelText("Story / descrição"), { target: { value: "Nova feature" } });
+    fireEvent.change(screen.getByLabelText("Modo de LLM"), { target: { value: "cheap" } });
+    fireEvent.click(screen.getByRole("button", { name: "Criar run" }));
+
+    await waitFor(() => expect(api.createRun).toHaveBeenCalledWith("Nova feature", "cheap"));
   });
 });
