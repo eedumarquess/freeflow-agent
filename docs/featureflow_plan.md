@@ -299,7 +299,9 @@ Hard requirements:
 
 ## Extensions (post-MVP)
 
-- **Impact-based test selection** — dependency map + coverage
-- **GitHub PR integration** — auto-create branch/PR + comment
-- **Quality plugins** — `ruff`, `mypy`
-- **Cheap/premium mode** — fewer/more LLM calls
+Status (2026-12-17): the four extensions below are implemented; see "Post-MVP extensions" in the README.
+
+- **Impact-based test selection** — dependency map + coverage → done with a static import map (`featureflow/test_selection.py`); coverage data is not used yet
+- **GitHub PR integration** — auto-create branch/PR + comment → done (`featureflow/github_pr.py`, `cli pr`, `POST /runs/{id}/pr`, `github.auto_pr`)
+- **Quality plugins** — `ruff`, `mypy` → done (`featureflow/quality.py`, node `QUALITY_CHECKS`)
+- **Cheap/premium mode** — fewer/more LLM calls → done (`featureflow/llm/modes.py`, `llm.mode`, `--mode`)

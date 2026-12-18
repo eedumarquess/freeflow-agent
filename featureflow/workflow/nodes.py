@@ -18,6 +18,7 @@ from featureflow.config import (
 )
 from featureflow.contracts import validate_change_request
 from featureflow.fs_ops import apply_patch, configure_run_logging, inspect_patch_limits
+from featureflow.github_pr import get_github_config, publish_pull_request
 from featureflow.git_ops import ensure_agent_branch, get_changed_files, get_current_diff, get_status_porcelain
 from featureflow.llm.modes import cfg_for_mode, get_mode_profile, resolve_mode, uses_llm
 from featureflow.llm.service import generate_diagnosis, generate_plan, generate_proposed_steps, generate_review
@@ -866,6 +867,21 @@ def finalize_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
         encoding="utf-8",
     )
     _persist_state(state, ctx)
+
+    gh_cfg = get_github_config(ctx.cfg)
+    if gh_cfg["enabled"] and gh_cfg["auto_pr"]:
+        # Runs only after FINALIZED is persisted: the final human gate already approved delivery.
+        try:
+            pr = publish_pull_request(state.run_id, ctx.cfg, ctx.repo_root, ctx.outputs_dir, ctx.allowed_roots)
+            state.status_meta.message = f"Pull request opened: {pr.get('url', '')}"
+        except Exception as exc:
+            error = _short_error(exc, max_len=500)
+            run_data = read_run(state.run_id, ctx.outputs_dir)
+            run_data["pr_error"] = error
+            write_run(state.run_id, ctx.outputs_dir, run_data, ctx.allowed_roots)
+            _append_markdown(Path(state.artifacts.run_report_path), "Pull Request (auto_pr)", f"- Failed: {error}")
+            state.status_meta.message = "Run finalized; automatic PR failed (see run-report.md)."
+        _persist_state(state, ctx)
     return state.model_dump()
 
 

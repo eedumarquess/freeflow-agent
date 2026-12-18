@@ -72,6 +72,12 @@ export async function runNext(runId: string): Promise<RunData> {
   return body.run;
 }
 
+export async function createPullRequest(runId: string): Promise<RunData> {
+  const response = await fetch(`${API_BASE}/runs/${runId}/pr`, { method: "POST" });
+  const body = await parseResponse<{ run: RunData }>(response);
+  return body.run;
+}
+
 export async function getArtifact(runId: string, name: string): Promise<string> {
   const response = await fetch(`${API_BASE}/runs/${runId}/artifacts/${name}`);
   if (!response.ok) {

@@ -10,6 +10,7 @@ from pydantic import BaseModel
 
 from featureflow.artifacts import create_run_artifacts
 from featureflow.config import get_allowed_write_roots, get_project_root, load_config
+from featureflow.github_pr import PullRequestError, publish_pull_request
 from featureflow.ids import generate_run_id
 from featureflow.storage import (
     STATUS_APPROVED_PATCH,
@@ -302,6 +303,21 @@ def run_next(run_id: str) -> dict[str, Any]:
     advance_until_pause_or_end(run_id)
     merged = read_run(run_id, str(runs_dir))
     return {"run": _normalize_run_payload(merged)}
+
+
+@app.post("/runs/{run_id}/pr")
+def create_pull_request(run_id: str) -> dict[str, Any]:
+    """Publish a FINALIZED run as a branch + GitHub PR (same as CLI: python -m cli.main pr)."""
+    runs_path, outputs_dir, allowed_roots = _runs_dir_from_config()
+    try:
+        read_run(run_id, outputs_dir)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Run not found") from exc
+    try:
+        pr = publish_pull_request(run_id, load_config(), get_project_root(), outputs_dir, allowed_roots)
+    except PullRequestError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"pr": pr, "run": _normalize_run_payload(read_run(run_id, outputs_dir))}
 
 
 @app.get("/runs/{run_id}/graph")

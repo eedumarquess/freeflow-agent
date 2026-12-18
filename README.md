@@ -82,6 +82,12 @@ python -m cli.main validate --run-id <run_id>
 
 # Apply a unified diff patch
 python -m cli.main apply <run_id> <patch_file>
+
+# Start a run with a specific LLM mode (cheap | standard | premium)
+python -m cli.main run "your feature" --mode cheap
+
+# Publish a FINALIZED run as a branch + GitHub PR (needs github.enabled and the gh CLI)
+python -m cli.main pr --run-id <run_id>
 ```
 
 ## API
@@ -102,6 +108,47 @@ python -m uvicorn web.api:app --reload
 | `/runs/{run_id}/graph` | GET | Get workflow node statuses |
 | `/runs/{run_id}/metrics` | GET | Get run metrics |
 | `/runs/{run_id}/artifacts/{name}` | GET | Download artifact files |
+| `/runs` | POST | Create a run (`story`, optional `mode`) |
+| `/runs/{run_id}/pr` | POST | Publish a finalized run as a GitHub PR |
+
+## Post-MVP extensions
+
+All four are opt-in and keep the original guarantees (allowlist, write roots, human gates).
+
+### Impact-based test selection (`tests.selection: affected`)
+
+`featureflow/test_selection.py` builds a static import map of the repository with `ast`
+(no code is executed) and selects only the test files that import the changed files,
+directly or transitively. It falls back to the full suite, with the reason in
+`run-report.md`, when `conftest.py`, `pyproject.toml`, `pytest.ini`, `requirements*.txt`
+or `featureflow.yaml` change, when no test maps to the change, or when there is no Python
+change. The selected command must match an entry of `security.allowed_command_prefixes`,
+which only accepts repo-relative paths after the prefix (no flags, `..` or absolute paths).
+
+### Quality plugins (`quality.plugins: [ruff, mypy]`)
+
+The `QUALITY_CHECKS` node runs after tests pass. `scope: changed` checks only the changed
+`.py` files; `scope: all` checks the repo. With `blocking: true`, findings send the run back
+to `DIAGNOSE`/`FIX_LOOP` like a test failure; with `blocking: false` they become risk notes.
+A tool that is not installed is reported as `skipped`.
+
+### Cheap / standard / premium mode (`llm.mode`, `--mode`)
+
+| Mode | Nodes that call the LLM | Model | Context |
+|------|------------------------|-------|---------|
+| `cheap` | PLAN (proposals come from "Likely Files" in the change request) | `llm.cheap_model` or `llm.model` | capped (80 files, 4k diff, 2k per key file) |
+| `standard` | PLAN, PROPOSE_CHANGES | `llm.model` | as configured |
+| `premium` | PLAN, PROPOSE_CHANGES, DIAGNOSE, REVIEW | `llm.premium_model` or `llm.model` | as configured |
+
+Every call is recorded in `run.json` under `llm_usage` (node, model, ok/error).
+
+### GitHub PR (`github.enabled`, `github.auto_pr`)
+
+Only after the FINAL gate (status `FINALIZED`): commits exactly the run's applied files on
+`agent/<run_id>` (never `git add -A`), pushes the branch and runs `gh pr create` with
+`pr-comment.md` as the body (draft by default). Triggered by `python -m cli.main pr`,
+`POST /runs/{run_id}/pr`, the button on the run page, or automatically at FINALIZE with
+`auto_pr: true` (a failure there is logged in `run-report.md` and does not fail the run).
 
 ## Configuration
 
@@ -128,9 +175,25 @@ security:
     - "web"
     - "cli"
 
-# Optional LLM integration (used in PLAN and PROPOSE_CHANGES only)
+tests:
+  selection: "all"          # all | affected
+  command: ["python", "-m", "pytest", "-q"]
+
+quality:
+  plugins: []               # ruff | mypy
+  scope: "changed"          # changed | all
+  blocking: false
+
+github:
+  enabled: false
+  auto_pr: false
+  remote: "origin"
+  draft: true
+
+# Optional LLM integration (nodes depend on llm.mode)
 llm:
   enabled: true
+  mode: "standard"          # cheap | standard | premium
   provider: "openai"   # openai | anthropic | gemini | ollama
   model: "gpt-4.1-mini"
   api_key: "<your-key>"
@@ -156,6 +219,13 @@ llm:
 | `llm.provider` | LLM provider: openai, anthropic, gemini, ollama | openai |
 | `llm.model` | Model to use | gpt-4.1-mini |
 | `llm.base_url` | Ollama base URL (ignored by other providers) | "" (Ollama: http://localhost:11434) |
+| `llm.mode` | cheap, standard or premium | standard |
+| `llm.cheap_model` / `llm.premium_model` | Model override per mode | `llm.model` |
+| `tests.selection` | all or affected | all |
+| `security.allowed_command_prefixes` | Prefixes extendable with repo-relative paths only | [] |
+| `quality.plugins` | ruff and/or mypy | [] |
+| `quality.blocking` | Findings send the run back to the fix loop | false |
+| `github.enabled` / `github.auto_pr` | PR publishing / publish automatically at FINALIZE | false / false |
 
 **LLM auth / env (per provider):** `openai` → `OPENAI_API_KEY`; `anthropic` → `ANTHROPIC_API_KEY`; `gemini` → `GOOGLE_API_KEY` or `GEMINI_API_KEY`; `ollama` → no key required.
 
@@ -188,7 +258,10 @@ free-flow-agent/
 │   ├── prompts/        # LLM prompt templates
 │   ├── config.py       # Configuration management
 │   ├── storage.py      # Run state persistence
-│   ├── shell.py        # Command allowlist executor
+│   ├── shell.py        # Command allowlist executor (exact + prefix)
+│   ├── test_selection.py # Impact-based test selection (import map)
+│   ├── quality.py      # ruff / mypy quality plugins
+│   ├── github_pr.py    # Branch + PR publishing with gh
 │   ├── fs_ops.py       # File operations with security
 │   └── artifacts.py    # Run artifact generation
 ├── web/                # FastAPI backend

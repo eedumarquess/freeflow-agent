@@ -68,6 +68,17 @@ export interface RunData {
     message?: string;
   };
   metrics_summary?: Partial<RunMetricsSummary>;
+  pr?: PullRequestInfo;
+  pr_error?: string;
+}
+
+export interface PullRequestInfo {
+  url: string;
+  branch?: string;
+  base?: string;
+  draft?: boolean;
+  commit?: string;
+  created_at?: string;
 }
 
 export interface GraphNode {

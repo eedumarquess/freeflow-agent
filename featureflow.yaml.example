@@ -17,6 +17,13 @@ quality:
   max_findings: 50
   # commands:            # optional overrides (must also be in allowed_command_prefixes)
   #   ruff: ["python", "-m", "ruff", "check", "--output-format=concise"]
+github:
+  # Publish a FINALIZED run as branch agent/<run_id> + PR (requires the gh CLI, authenticated).
+  enabled: false
+  auto_pr: false         # true: open the PR automatically at FINALIZE (after the final gate)
+  remote: "origin"
+  draft: true
+  # base_branch: "main"  # defaults to project.base_branch
 security:
   allowed_commands:
     - ["pytest", "-q"]
