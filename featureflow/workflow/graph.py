@@ -40,6 +40,7 @@ NODE_NAMES = (
     "RUN_TESTS",
     "DIAGNOSE",
     "FIX_LOOP",
+    "QUALITY_CHECKS",
     "REGRESSION_RISK",
     "REVIEW",
     "FINALIZE",
@@ -67,7 +68,7 @@ def route_from_status(state: dict[str, Any]) -> str:
     if status == STATUS_TESTS_FAILED:
         return "DIAGNOSE"
     if status == STATUS_TESTS_PASSED:
-        return "REGRESSION_RISK"
+        return "QUALITY_CHECKS"
     if status == STATUS_FINALIZED:
         return "FINALIZE"
     if status == STATUS_FAILED:
@@ -93,6 +94,15 @@ def route_after_await(state: dict[str, Any]) -> str:
 
 
 def route_after_tests(state: dict[str, Any]) -> str:
+    status = str(state.get("status", ""))
+    if status == STATUS_TESTS_PASSED:
+        return "QUALITY_CHECKS"
+    if status == STATUS_TESTS_FAILED:
+        return "DIAGNOSE"
+    return END
+
+
+def route_after_quality(state: dict[str, Any]) -> str:
     status = str(state.get("status", ""))
     if status == STATUS_TESTS_PASSED:
         return "REGRESSION_RISK"
@@ -142,6 +152,8 @@ class _FallbackCompiledGraph:
                 step = "FIX_LOOP"
             elif step == "FIX_LOOP":
                 step = route_after_fix_loop(state)
+            elif step == "QUALITY_CHECKS":
+                step = route_after_quality(state)
             elif step == "REGRESSION_RISK":
                 step = "REVIEW"
             elif step == "REVIEW":
@@ -172,6 +184,7 @@ def build_graph(ctx: NodeContext) -> Any:
     builder.add_conditional_edges("RUN_TESTS", route_after_tests)
     builder.add_edge("DIAGNOSE", "FIX_LOOP")
     builder.add_conditional_edges("FIX_LOOP", route_after_fix_loop)
+    builder.add_conditional_edges("QUALITY_CHECKS", route_after_quality)
     builder.add_edge("REGRESSION_RISK", "REVIEW")
     builder.add_edge("REVIEW", "AWAIT_APPROVAL")
     builder.add_conditional_edges("AWAIT_APPROVAL", route_after_await)

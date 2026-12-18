@@ -42,3 +42,19 @@ def get_current_diff(repo_path: str | Path) -> str:
 
 def get_status_porcelain(repo_path: str | Path) -> str:
     return _run_git(["status", "--porcelain"], Path(repo_path))
+
+
+def get_changed_files(repo_path: str | Path) -> list[str]:
+    """Modified, added, deleted and untracked paths (repo-relative, posix)."""
+    out = _run_git(["status", "--porcelain", "--untracked-files=all"], Path(repo_path))
+    files: list[str] = []
+    for line in out.splitlines():
+        if len(line) < 4:
+            continue
+        path = line[3:]
+        if " -> " in path:
+            path = path.split(" -> ", 1)[1]
+        path = path.strip().strip('"')
+        if path:
+            files.append(path)
+    return sorted(set(files))

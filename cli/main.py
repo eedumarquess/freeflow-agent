@@ -8,7 +8,9 @@ from featureflow.artifacts import append_command_logs_to_run_report, create_run_
 from featureflow.config import get_allowed_write_roots, get_project_root, load_config
 from featureflow.contracts import validate_change_request
 from featureflow.fs_ops import apply_patch, configure_run_logging, inspect_patch_limits
+from featureflow.github_pr import PullRequestError, publish_pull_request
 from featureflow.ids import generate_run_id
+from featureflow.llm.modes import MODES
 from featureflow.shell import run_command
 from featureflow.storage import (
     GATE_FINAL,
@@ -117,15 +119,29 @@ def init() -> None:
 
 
 @app.command()
-def run(story: str = typer.Argument(..., help="Story or feature description for this run")) -> None:
+def run(
+    story: str = typer.Argument(..., help="Story or feature description for this run"),
+    mode: str | None = typer.Option(
+        None,
+        "--mode",
+        help="LLM mode for this run: cheap | standard | premium (default: llm.mode or standard)",
+    ),
+) -> None:
     """Start a run: create run_id, run.json, and artifacts."""
+    inputs: dict[str, str] = {"story": story}
+    if mode is not None:
+        normalized_mode = mode.strip().lower()
+        if normalized_mode not in MODES:
+            typer.echo(f"Invalid mode '{mode}'. Expected one of: {', '.join(MODES)}")
+            raise typer.Exit(code=1)
+        inputs["mode"] = normalized_mode
     cfg = load_config()
     root = get_project_root()
     run_id = generate_run_id()
     outputs_dir = str(root / cfg["runs"]["outputs_dir"])
     allowed_roots = get_allowed_write_roots(cfg)
 
-    init_run(run_id, {"story": story}, outputs_dir, allowed_roots)
+    init_run(run_id, inputs, outputs_dir, allowed_roots)
     create_run_artifacts(run_id, outputs_dir, allowed_roots)
     advance_until_pause_or_end(run_id, cfg=cfg, root=root)
     status = read_run(run_id, outputs_dir).get("status", "")
@@ -295,6 +311,21 @@ def apply(
     write_run(run_id, outputs_dir, run_data, allowed_roots)
 
     typer.echo(f"Applied patch with {len(changed_files)} file(s) changed")
+
+
+@app.command()
+def pr(run_id: str = typer.Option(..., "--run-id", help="Finalized run to publish as a GitHub PR")) -> None:
+    """Commit the run's files on agent/<run_id>, push it and open a PR with gh (needs github.enabled)."""
+    cfg = load_config()
+    root = get_project_root()
+    outputs_dir = str(root / cfg["runs"]["outputs_dir"])
+    allowed_roots = get_allowed_write_roots(cfg)
+    try:
+        result = publish_pull_request(run_id, cfg, root, outputs_dir, allowed_roots)
+    except (PullRequestError, FileNotFoundError) as exc:
+        typer.echo(f"PR not created: {exc}")
+        raise typer.Exit(code=1) from exc
+    typer.echo(f"Pull request: {result['url']}")
 
 
 if __name__ == "__main__":

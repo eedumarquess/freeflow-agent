@@ -1,11 +1,42 @@
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
 from .storage import append_command
 from .time_utils import utc_now_iso
+
+
+_SAFE_ARG = re.compile(r"^[A-Za-z0-9_./\\-]+$")
+
+
+def _is_safe_path_arg(arg: str) -> bool:
+    """A prefix extension argument must be a plain repo-relative path, never a flag."""
+    if not arg or arg.startswith("-") or not _SAFE_ARG.match(arg):
+        return False
+    normalized = arg.replace("\\", "/")
+    if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+        return False
+    return ".." not in normalized.split("/")
+
+
+def is_command_allowed(
+    cmd: list[str],
+    allowed_commands: list[list[str]],
+    allowed_prefixes: list[list[str]] | None = None,
+) -> bool:
+    """Exact match against allowed_commands, or an allowed prefix followed only by safe path args."""
+    if cmd in allowed_commands:
+        return True
+    for prefix in allowed_prefixes or []:
+        prefix = list(prefix)
+        if not prefix or cmd[: len(prefix)] != prefix:
+            continue
+        if all(_is_safe_path_arg(arg) for arg in cmd[len(prefix) :]):
+            return True
+    return False
 
 
 def run_command(
@@ -16,8 +47,9 @@ def run_command(
     timeout_seconds: int,
     cwd: Path | str | None = None,
     allowed_write_roots: list[str] | None = None,
+    allowed_prefixes: list[list[str]] | None = None,
 ) -> dict:
-    if cmd not in allowed_commands:
+    if not is_command_allowed(cmd, allowed_commands, allowed_prefixes):
         raise PermissionError(f"Command not allowed: {cmd}")
 
     started_at = utc_now_iso()

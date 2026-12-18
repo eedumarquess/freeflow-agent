@@ -8,12 +8,22 @@ from pathlib import Path
 from typing import Any, Callable
 
 from featureflow.artifacts import append_command_logs_to_run_report, create_run_artifacts
-from featureflow.config import get_allowed_write_roots, get_llm_config
+from featureflow.config import (
+    DEFAULT_TEST_COMMAND,
+    get_allowed_command_prefixes,
+    get_allowed_commands,
+    get_allowed_write_roots,
+    get_llm_config,
+    get_tests_config,
+)
 from featureflow.contracts import validate_change_request
 from featureflow.fs_ops import apply_patch, configure_run_logging, inspect_patch_limits
-from featureflow.git_ops import ensure_agent_branch, get_current_diff, get_status_porcelain
-from featureflow.llm.service import generate_plan, generate_proposed_steps
-from featureflow.shell import run_command
+from featureflow.github_pr import get_github_config, publish_pull_request
+from featureflow.git_ops import ensure_agent_branch, get_changed_files, get_current_diff, get_status_porcelain
+from featureflow.llm.modes import cfg_for_mode, get_mode_profile, resolve_mode, uses_llm
+from featureflow.llm.service import generate_diagnosis, generate_plan, generate_proposed_steps, generate_review
+from featureflow.quality import run_quality_checks
+from featureflow.shell import is_command_allowed, run_command
 from featureflow.storage import (
     STATUS_FAILED,
     STATUS_FINALIZED,
@@ -30,6 +40,7 @@ from featureflow.storage import (
     read_run,
     write_run,
 )
+from featureflow.test_selection import SelectionResult, select_affected_tests
 from featureflow.telemetry import append_node_event, write_metrics_json
 from featureflow.time_utils import utc_now_iso
 
@@ -180,6 +191,68 @@ def _sync_commands(state: RunGraphState, ctx: NodeContext) -> None:
         state.approvals.approvals_log = approvals
 
 
+def _mode(state: RunGraphState, ctx: NodeContext) -> str:
+    return resolve_mode(ctx.cfg, state.inputs.model_dump())
+
+
+def _record_llm_call(state: RunGraphState, ctx: NodeContext, node: str, ok: bool, error: str = "") -> None:
+    mode = _mode(state, ctx)
+    usage = dict(state.llm_usage) if state.llm_usage else {}
+    calls = list(usage.get("calls") or [])
+    call: dict[str, Any] = {
+        "node": node,
+        "model": get_mode_profile(ctx.cfg, mode).model,
+        "ok": ok,
+        "at": utc_now_iso(),
+    }
+    if error:
+        call["error"] = error
+    calls.append(call)
+    state.llm_usage = {"mode": mode, "calls": calls, "total_calls": len(calls)}
+
+
+def _ensure_usage_mode(state: RunGraphState, ctx: NodeContext) -> None:
+    if not state.llm_usage:
+        state.llm_usage = {"mode": _mode(state, ctx), "calls": [], "total_calls": 0}
+
+
+_LIKELY_FILES_HEADER = re.compile(r"^#{1,6}\s*likely\s+files\s*$", re.IGNORECASE)
+
+
+def _likely_files_from_change_request(change_request_md: str) -> list[str]:
+    files: list[str] = []
+    in_section = False
+    for line in change_request_md.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            in_section = bool(_LIKELY_FILES_HEADER.match(stripped))
+            continue
+        if not in_section or not stripped.startswith(("-", "*")):
+            continue
+        candidate = stripped.lstrip("-* ").strip()
+        match = re.search(r"`([^`]+)`", candidate)
+        candidate = match.group(1) if match else candidate.split()[0] if candidate else ""
+        if candidate:
+            files.append(candidate)
+    return files
+
+
+def _steps_from_plan(state: RunGraphState, ctx: NodeContext) -> list[ProposedStep]:
+    steps: list[ProposedStep] = []
+    for raw in _likely_files_from_change_request(state.plan.change_request_md):
+        sanitized = _sanitize_step_file(raw, ctx)
+        if sanitized and sanitized not in {step.file for step in steps}:
+            steps.append(
+                ProposedStep(
+                    id=f"plan-{len(steps) + 1}",
+                    file=sanitized,
+                    intent="implement-story-change",
+                    reason="Listed under 'Likely Files' in change-request.md.",
+                )
+            )
+    return steps
+
+
 def load_context_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     state = _load_state(data, ctx)
     state.status_meta.last_node = "LOAD_CONTEXT"
@@ -222,13 +295,16 @@ def plan_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     plan_source = "templates"
     plan_note = "LLM disabled or story missing; using existing templates."
 
-    llm_cfg = get_llm_config(ctx.cfg)
-    if llm_cfg["enabled"] and state.inputs.story.strip():
+    mode = _mode(state, ctx)
+    _ensure_usage_mode(state, ctx)
+    mode_cfg = cfg_for_mode(ctx.cfg, mode)
+    llm_cfg = get_llm_config(mode_cfg)
+    if uses_llm(ctx.cfg, mode, "PLAN") and state.inputs.story.strip():
         try:
             generated = generate_plan(
                 story=state.inputs.story,
                 context_dict=_build_llm_context(state),
-                cfg=ctx.cfg,
+                cfg=mode_cfg,
             )
             change_request_path.write_text(generated.change_request_md, encoding="utf-8")
             test_plan_path.write_text(generated.test_plan_md, encoding="utf-8")
@@ -237,9 +313,11 @@ def plan_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
                 f"Plan artifacts generated from LLM (provider: {llm_cfg.get('provider', 'openai')}, "
                 f"model: {llm_cfg.get('model', '')})."
             )
+            _record_llm_call(state, ctx, "PLAN", ok=True)
         except Exception as exc:
             plan_source = "fallback"
             plan_note = f"LLM plan generation failed; templates kept. {_short_error(exc)}"
+            _record_llm_call(state, ctx, "PLAN", ok=False, error=_short_error(exc))
 
     state.plan.change_request_md = _read_if_exists(change_request_path)
     state.plan.test_plan_md = _read_if_exists(test_plan_path)
@@ -255,6 +333,7 @@ def plan_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
         "Node PLAN",
         "\n".join(
             [
+                f"- Mode: `{mode}`",
                 f"- Source: `{plan_source}`",
                 f"- Detail: {plan_note}",
                 "- Plan artifacts synced into graph state.",
@@ -286,16 +365,20 @@ def propose_changes_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, An
         proposal_source = "manual"
         proposal_note = "Manual patch already applied; reviewing changed files."
     else:
-        llm_cfg = get_llm_config(ctx.cfg)
-        if llm_cfg["enabled"]:
+        mode = _mode(state, ctx)
+        _ensure_usage_mode(state, ctx)
+        mode_cfg = cfg_for_mode(ctx.cfg, mode)
+        llm_cfg = get_llm_config(mode_cfg)
+        if uses_llm(ctx.cfg, mode, "PROPOSE_CHANGES"):
             try:
                 generated = generate_proposed_steps(
                     story=state.inputs.story,
                     change_request_md=state.plan.change_request_md,
                     test_plan_md=state.plan.test_plan_md,
                     context_dict=_build_llm_context(state),
-                    cfg=ctx.cfg,
+                    cfg=mode_cfg,
                 )
+                _record_llm_call(state, ctx, "PROPOSE_CHANGES", ok=True)
                 valid_steps: list[ProposedStep] = []
                 for idx, step in enumerate(generated.steps, start=1):
                     sanitized_file = _sanitize_step_file(step.file, ctx)
@@ -322,13 +405,21 @@ def propose_changes_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, An
                     proposal_source = "fallback-deterministic"
                     proposal_note = "LLM returned no valid steps; deterministic fallback used."
             except Exception as exc:
+                _record_llm_call(state, ctx, "PROPOSE_CHANGES", ok=False, error=_short_error(exc))
                 proposed = _deterministic_proposed_steps(state)
                 proposal_source = "fallback-deterministic"
                 proposal_note = f"LLM proposal failed; deterministic fallback used. {_short_error(exc)}"
         else:
-            proposed = _deterministic_proposed_steps(state)
-            proposal_source = "fallback-deterministic"
-            proposal_note = "LLM disabled; deterministic fallback used."
+            reason = "LLM disabled" if not llm_cfg["enabled"] else f"mode `{mode}` skips LLM proposals"
+            plan_steps = _steps_from_plan(state, ctx)
+            if plan_steps:
+                proposed = plan_steps
+                proposal_source = "plan-likely-files"
+                proposal_note = f"{reason}; steps taken from 'Likely Files' in change-request.md."
+            else:
+                proposed = _deterministic_proposed_steps(state)
+                proposal_source = "fallback-deterministic"
+                proposal_note = f"{reason}; deterministic fallback used."
 
     if not proposed:
         proposed = _deterministic_proposed_steps(state)
@@ -433,21 +524,68 @@ def apply_changes_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]
     return state.model_dump()
 
 
+def _full_suite_command(allowed_commands: list[list[str]], configured: list[str] | None) -> list[str]:
+    if configured and configured in allowed_commands:
+        return list(configured)
+    # Prefer cross-platform "python -m pytest -q" when allowed (Windows often lacks pytest on PATH)
+    for candidate in (DEFAULT_TEST_COMMAND, ["pytest", "-q"]):
+        if candidate in allowed_commands:
+            return list(candidate)
+    if configured:
+        return list(configured)
+    return allowed_commands[0] if allowed_commands else ["pytest", "-q"]
+
+
+def _changed_files_for_selection(state: RunGraphState, ctx: NodeContext) -> list[str]:
+    if state.edits.applied_files:
+        return list(state.edits.applied_files)
+    try:
+        return get_changed_files(ctx.repo_root)
+    except RuntimeError:
+        return []
+
+
+def _select_test_command(
+    state: RunGraphState,
+    ctx: NodeContext,
+    allowed_commands: list[list[str]],
+    allowed_prefixes: list[list[str]],
+) -> tuple[list[str], SelectionResult]:
+    tests_cfg = get_tests_config(ctx.cfg)
+    full_cmd = _full_suite_command(allowed_commands, tests_cfg["command"])
+    if tests_cfg["selection"] != "affected":
+        return full_cmd, SelectionResult(mode="all", reason="Test selection disabled (tests.selection: all).")
+
+    selection = select_affected_tests(ctx.repo_root, _changed_files_for_selection(state, ctx))
+    if selection.mode != "affected":
+        return full_cmd, selection
+
+    base = tests_cfg["command"] or DEFAULT_TEST_COMMAND
+    candidate = [*base, *selection.tests]
+    if not is_command_allowed(candidate, allowed_commands, allowed_prefixes):
+        return full_cmd, SelectionResult(
+            mode="all",
+            reason=(
+                f"Selected tests could not run: {base} is not in security.allowed_command_prefixes "
+                "(allowlist); running the full suite."
+            ),
+        )
+    return candidate, selection
+
+
 def run_tests_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     state = _load_state(data, ctx)
     state.status_meta.last_node = "RUN_TESTS"
     state.status_meta.stage = "tests_running"
     state.status = STATUS_TESTS_RUNNING
+    state.quality = {}
     _persist_state(state, ctx)
 
-    allowed_commands = ctx.cfg.get("security", {}).get("allowed_commands", [])
+    allowed_commands = get_allowed_commands(ctx.cfg)
+    allowed_prefixes = get_allowed_command_prefixes(ctx.cfg)
     timeout_seconds = int(ctx.cfg.get("runs", {}).get("timeout_seconds", 600))
-    # Prefer cross-platform "python -m pytest -q" when allowed (Windows often lacks pytest on PATH)
-    pytest_cmd = ["python", "-m", "pytest", "-q"]
-    if pytest_cmd not in allowed_commands:
-        pytest_cmd = ["pytest", "-q"]
-    if pytest_cmd not in allowed_commands:
-        pytest_cmd = allowed_commands[0] if allowed_commands else ["pytest", "-q"]
+    pytest_cmd, selection = _select_test_command(state, ctx, allowed_commands, allowed_prefixes)
+    state.tests.selection = selection.to_dict()
     started = time.time()
     try:
         result = run_command(
@@ -458,6 +596,7 @@ def run_tests_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
             timeout_seconds,
             cwd=ctx.repo_root,
             allowed_write_roots=ctx.allowed_roots,
+            allowed_prefixes=allowed_prefixes,
         )
     except PermissionError as exc:
         now = utc_now_iso()
@@ -492,10 +631,13 @@ def run_tests_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     _sync_commands(state, ctx)
     append_command_logs_to_run_report(state.run_id, ctx.outputs_dir, ctx.allowed_roots)
 
+    selection_line = f"Test selection: `{selection.mode}` — {selection.reason}"
+    if selection.tests:
+        selection_line += "\n" + "\n".join(f"- `{path}`" for path in selection.tests)
     _append_markdown(
         Path(state.artifacts.run_report_path),
         "Node RUN_TESTS",
-        f"Exit code: {exit_code}\nStdout:\n{state.tests.last_stdout}\nStderr:\n{state.tests.last_stderr}",
+        f"{selection_line}\nExit code: {exit_code}\nStdout:\n{state.tests.last_stdout}\nStderr:\n{state.tests.last_stderr}",
     )
     _persist_state(state, ctx)
     return state.model_dump()
@@ -507,7 +649,9 @@ def diagnose_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     state.status_meta.stage = "diagnosed"
 
     failures: list[str] = []
-    for line in state.tests.last_stdout.splitlines():
+    if state.quality.get("blocking_failed"):
+        failures = list(state.quality.get("failure_lines") or ["Blocking quality check failed."])
+    for line in ([] if failures else state.tests.last_stdout.splitlines()):
         if "FAILED" in line or "ERROR" in line:
             failures.append(line.strip())
     if not failures and state.tests.last_stderr:
@@ -516,12 +660,34 @@ def diagnose_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
         failures.append("No explicit pytest failure parsed.")
 
     state.tests.failures = failures
+    state.tests.diagnosis = {}
     state.status_meta.message = "Test failures diagnosed."
-    _append_markdown(
-        Path(state.artifacts.run_report_path),
-        "Node DIAGNOSE",
-        "\n".join(f"- {item}" for item in failures),
-    )
+    lines = [f"- {item}" for item in failures]
+    mode = _mode(state, ctx)
+    if uses_llm(ctx.cfg, mode, "DIAGNOSE"):
+        try:
+            diagnosis = generate_diagnosis(
+                story=state.inputs.story,
+                failures=failures,
+                test_output=f"{state.tests.last_stdout}\n{state.tests.last_stderr}",
+                change_request_md=state.plan.change_request_md,
+                applied_files=list(state.edits.applied_files),
+                cfg=cfg_for_mode(ctx.cfg, mode),
+            )
+            state.tests.diagnosis = diagnosis.model_dump()
+            _record_llm_call(state, ctx, "DIAGNOSE", ok=True)
+            lines += [
+                "",
+                f"**LLM diagnosis** (`{mode}` mode)",
+                f"- Summary: {diagnosis.summary}",
+                f"- Likely cause: {diagnosis.likely_cause}",
+                f"- Suggested fix: {diagnosis.suggested_fix}",
+                f"- Fix target: `{diagnosis.fix_target}`",
+            ]
+        except Exception as exc:
+            _record_llm_call(state, ctx, "DIAGNOSE", ok=False, error=_short_error(exc))
+            lines.append(f"- LLM diagnosis unavailable: {_short_error(exc)}")
+    _append_markdown(Path(state.artifacts.run_report_path), "Node DIAGNOSE", "\n".join(lines))
     _persist_state(state, ctx)
     return state.model_dump()
 
@@ -547,6 +713,35 @@ def fix_loop_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     return state.model_dump()
 
 
+def quality_checks_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
+    state = _load_state(data, ctx)
+    state.status_meta.last_node = "QUALITY_CHECKS"
+    state.status_meta.stage = "quality_checks"
+
+    timeout_seconds = int(ctx.cfg.get("runs", {}).get("timeout_seconds", 600))
+    report = run_quality_checks(
+        ctx.repo_root,
+        _changed_files_for_selection(state, ctx),
+        ctx.cfg,
+        timeout_seconds=timeout_seconds,
+    )
+    state.quality = {**report.to_dict(), "failure_lines": report.failure_lines()}
+    if report.results:
+        _append_markdown(Path(state.artifacts.run_report_path), "Node QUALITY_CHECKS", report.to_markdown())
+
+    if report.blocking_failed:
+        state.status = STATUS_TESTS_FAILED
+        state.status_meta.message = "Blocking quality checks failed."
+    else:
+        state.status = STATUS_TESTS_PASSED
+        failed = [r.plugin for r in report.results if r.status == "failed"]
+        if failed:
+            note = f"Quality warnings (non-blocking): {', '.join(failed)} reported findings."
+            state.risk.notes = sorted(set([*state.risk.notes, note]))
+    _persist_state(state, ctx)
+    return state.model_dump()
+
+
 def regression_risk_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     state = _load_state(data, ctx)
     state.status_meta.last_node = "REGRESSION_RISK"
@@ -560,6 +755,7 @@ def regression_risk_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, An
         except RuntimeError:
             impacted = []
     impacted = sorted(set(impacted))
+    carried_notes = [note for note in state.risk.notes if note.startswith("Quality warnings")]
     state.risk.impacted_paths = impacted
     if not impacted:
         state.risk.regression_level = "low"
@@ -570,7 +766,11 @@ def regression_risk_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, An
     else:
         state.risk.regression_level = "high"
         state.risk.notes = ["Multiple files changed; broad regression surface."]
-    state.risk.suggested_tests = ["python -m pytest -q"]
+    state.risk.notes = [*state.risk.notes, *carried_notes]
+    selected = state.tests.selection.get("tests") if state.tests.selection.get("mode") == "affected" else None
+    state.risk.suggested_tests = (
+        [f"python -m pytest -q {' '.join(selected)}", "python -m pytest -q"] if selected else ["python -m pytest -q"]
+    )
 
     _append_markdown(
         Path(state.artifacts.risk_report_path),
@@ -580,6 +780,7 @@ def regression_risk_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, An
                 f"- Level: {state.risk.regression_level}",
                 f"- Impacted paths: {', '.join(state.risk.impacted_paths) or '(none)'}",
                 f"- Suggested tests: {', '.join(state.risk.suggested_tests)}",
+                *[f"- Note: {note}" for note in state.risk.notes],
             ]
         ),
     )
@@ -602,6 +803,29 @@ def review_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
         state.risk.notes = sorted(set([*state.risk.notes, *notes]))
     else:
         state.status_meta.message = "Review passed; waiting for final approval."
+
+    mode = _mode(state, ctx)
+    if uses_llm(ctx.cfg, mode, "REVIEW"):
+        try:
+            diff = get_current_diff(ctx.repo_root)
+        except RuntimeError:
+            diff = ""
+        try:
+            review = generate_review(
+                story=state.inputs.story,
+                change_request_md=state.plan.change_request_md,
+                diff=diff or state.edits.patch_text,
+                test_summary=state.tests.last_stdout[-2000:],
+                cfg=cfg_for_mode(ctx.cfg, mode),
+            )
+            _record_llm_call(state, ctx, "REVIEW", ok=True)
+            notes = [f"LLM review: {issue}" for issue in review.issues]
+            state.risk.notes = sorted(set([*state.risk.notes, *notes]))
+            body = [f"- Verdict: `{review.verdict}`", *[f"- {issue}" for issue in review.issues]]
+        except Exception as exc:
+            _record_llm_call(state, ctx, "REVIEW", ok=False, error=_short_error(exc))
+            body = [f"- LLM review unavailable: {_short_error(exc)}"]
+        _append_markdown(Path(state.artifacts.run_report_path), "Node REVIEW (LLM)", "\n".join(body))
     _persist_state(state, ctx)
     return state.model_dump()
 
@@ -643,6 +867,21 @@ def finalize_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
         encoding="utf-8",
     )
     _persist_state(state, ctx)
+
+    gh_cfg = get_github_config(ctx.cfg)
+    if gh_cfg["enabled"] and gh_cfg["auto_pr"]:
+        # Runs only after FINALIZED is persisted: the final human gate already approved delivery.
+        try:
+            pr = publish_pull_request(state.run_id, ctx.cfg, ctx.repo_root, ctx.outputs_dir, ctx.allowed_roots)
+            state.status_meta.message = f"Pull request opened: {pr.get('url', '')}"
+        except Exception as exc:
+            error = _short_error(exc, max_len=500)
+            run_data = read_run(state.run_id, ctx.outputs_dir)
+            run_data["pr_error"] = error
+            write_run(state.run_id, ctx.outputs_dir, run_data, ctx.allowed_roots)
+            _append_markdown(Path(state.artifacts.run_report_path), "Pull Request (auto_pr)", f"- Failed: {error}")
+            state.status_meta.message = "Run finalized; automatic PR failed (see run-report.md)."
+        _persist_state(state, ctx)
     return state.model_dump()
 
 
@@ -739,6 +978,7 @@ def get_node_handlers(ctx: NodeContext) -> dict[str, Any]:
         "RUN_TESTS": lambda data: run_tests_node(data, ctx),
         "DIAGNOSE": lambda data: diagnose_node(data, ctx),
         "FIX_LOOP": lambda data: fix_loop_node(data, ctx),
+        "QUALITY_CHECKS": lambda data: quality_checks_node(data, ctx),
         "REGRESSION_RISK": lambda data: regression_risk_node(data, ctx),
         "REVIEW": lambda data: review_node(data, ctx),
         "FINALIZE": lambda data: finalize_node(data, ctx),

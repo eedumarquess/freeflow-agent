@@ -6,7 +6,7 @@ import { DiffViewer } from "../components/DiffViewer";
 import { GateActions } from "../components/GateActions";
 import { GraphView } from "../components/GraphView";
 import { StatusBadge } from "../components/StatusBadge";
-import { decideGate, getRun, getRunGraph, getRunMetrics, runNext } from "../lib/api";
+import { createPullRequest, decideGate, getRun, getRunGraph, getRunMetrics, runNext } from "../lib/api";
 import type { Gate, RunData, RunGraph, RunMetrics } from "../types";
 
 function formatDuration(seconds: number | null | undefined): string {
@@ -45,6 +45,8 @@ export function RunDetailPage(): JSX.Element {
   const [nextLoading, setNextLoading] = useState(false);
   const [error, setError] = useState("");
   const [decisionMessage, setDecisionMessage] = useState("");
+  const [prLoading, setPrLoading] = useState(false);
+  const [prError, setPrError] = useState("");
 
   const loadData = useCallback(async () => {
     setLoading(true);
@@ -133,6 +135,19 @@ export function RunDetailPage(): JSX.Element {
           ? null
           : rawPending;
   const diffText = run.context?.current_diff || run.edits?.patch_text || "";
+  const onCreatePr = async (): Promise<void> => {
+    setPrLoading(true);
+    setPrError("");
+    try {
+      const updated = await createPullRequest(run.run_id);
+      setRun(updated);
+    } catch (err) {
+      setPrError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setPrLoading(false);
+    }
+  };
+
   const canContinue =
     !pendingGate &&
     run.status !== "FINALIZED" &&
@@ -181,6 +196,34 @@ export function RunDetailPage(): JSX.Element {
       {decisionMessage && <p className="success">{decisionMessage}</p>}
 
       <GateActions pendingGate={pendingGate} loading={decisionLoading} onDecision={onDecision} />
+
+      {run.status === "FINALIZED" && (
+        <section className="card">
+          <h3>Pull request</h3>
+          {run.pr?.url ? (
+            <p>
+              PR aberto:{" "}
+              <a href={run.pr.url} target="_blank" rel="noreferrer">
+                {run.pr.url}
+              </a>
+              {run.pr.branch && (
+                <>
+                  {" "}
+                  (<code>{run.pr.branch}</code> → <code>{run.pr.base}</code>)
+                </>
+              )}
+            </p>
+          ) : (
+            <>
+              <p>Faz commit dos arquivos da run, envia a branch e abre o PR com o pr-comment.md.</p>
+              <button type="button" disabled={prLoading} onClick={() => void onCreatePr()}>
+                {prLoading ? "Abrindo PR…" : "Abrir PR no GitHub"}
+              </button>
+            </>
+          )}
+          {(prError || (!run.pr?.url && run.pr_error)) && <p className="error">{prError || run.pr_error}</p>}
+        </section>
+      )}
 
       {canContinue && (
         <section className="card">

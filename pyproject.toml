@@ -25,3 +25,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["featureflow*", "cli*"]
+
+[tool.setuptools.package-data]
+featureflow = ["prompts/*.md"]

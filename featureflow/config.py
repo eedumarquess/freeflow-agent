@@ -119,3 +119,41 @@ def get_llm_config(cfg: dict[str, Any]) -> dict[str, Any]:
         _to_int(merged.get("max_key_file_chars"), DEFAULT_LLM_CONFIG["max_key_file_chars"]),
     )
     return merged
+
+
+DEFAULT_TEST_COMMAND = ["python", "-m", "pytest", "-q"]
+SUPPORTED_TEST_SELECTIONS = ("all", "affected")
+
+
+def _command_list(value: Any) -> list[list[str]]:
+    if not isinstance(value, list):
+        return []
+    out: list[list[str]] = []
+    for item in value:
+        if isinstance(item, list) and item and all(isinstance(part, str) for part in item):
+            out.append(list(item))
+    return out
+
+
+def get_allowed_commands(cfg: dict[str, Any]) -> list[list[str]]:
+    security = cfg.get("security", {}) if isinstance(cfg, dict) else {}
+    return _command_list(security.get("allowed_commands", []) if isinstance(security, dict) else [])
+
+
+def get_allowed_command_prefixes(cfg: dict[str, Any]) -> list[list[str]]:
+    """Prefixes that may be extended with repo-relative paths only (see shell.is_command_allowed)."""
+    security = cfg.get("security", {}) if isinstance(cfg, dict) else {}
+    return _command_list(security.get("allowed_command_prefixes", []) if isinstance(security, dict) else [])
+
+
+def get_tests_config(cfg: dict[str, Any]) -> dict[str, Any]:
+    raw = cfg.get("tests", {}) if isinstance(cfg, dict) else {}
+    if not isinstance(raw, dict):
+        raw = {}
+    selection = str(raw.get("selection", "all") or "all").strip().lower()
+    if selection not in SUPPORTED_TEST_SELECTIONS:
+        selection = "all"
+    command = raw.get("command")
+    if not (isinstance(command, list) and command and all(isinstance(part, str) for part in command)):
+        command = None
+    return {"selection": selection, "command": command}

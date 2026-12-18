@@ -135,4 +135,58 @@ describe("RunDetailPage", () => {
       expect(api.decideGate).toHaveBeenCalledWith("run-1", "patch", false, "");
     });
   });
+
+  function mockFinalized(run: Partial<Awaited<ReturnType<typeof api.getRun>>>): void {
+    vi.mocked(api.getRun).mockResolvedValue({
+      run_id: "run-1",
+      status: "FINALIZED",
+      approvals_state: { pending_gate: null },
+      status_meta: { last_node: "FINALIZE", message: "done" },
+      approvals: [],
+      commands: [],
+      ...run,
+    });
+    vi.mocked(api.getRunGraph).mockResolvedValue({ run_id: "run-1", status: "FINALIZED", nodes: [] });
+    vi.mocked(api.getRunMetrics).mockResolvedValue({
+      run_id: "run-1",
+      status: "FINALIZED",
+      generated_at: "2026-02-20T11:00:00Z",
+      summary: { total_duration_sec: 1, loop_iters: 0, test_failures: 0, run_failed: 0, total_failures: 0 },
+      failures: { test_failures: 0, run_failed: 0, total_failures: 0 },
+      has_node_telemetry: false,
+      nodes: [],
+    });
+    vi.mocked(api.getArtifact).mockResolvedValue("# PR Comment");
+  }
+
+  it("opens a pull request for a finalized run and shows its link", async () => {
+    mockFinalized({});
+    vi.mocked(api.createPullRequest).mockResolvedValue({
+      run_id: "run-1",
+      status: "FINALIZED",
+      pr: { url: "https://github.com/acme/repo/pull/9", branch: "agent/run-1", base: "main" },
+    });
+
+    renderDetailRoute();
+
+    fireEvent.click(await screen.findByRole("button", { name: "Abrir PR no GitHub" }));
+    await waitFor(() => expect(api.createPullRequest).toHaveBeenCalledWith("run-1"));
+    const link = await screen.findByRole("link", { name: "https://github.com/acme/repo/pull/9" });
+    expect(link).toHaveAttribute("href", "https://github.com/acme/repo/pull/9");
+  });
+
+  it("shows the existing PR instead of the button", async () => {
+    mockFinalized({ pr: { url: "https://github.com/acme/repo/pull/3", branch: "agent/run-1", base: "main" } });
+    renderDetailRoute();
+    expect(await screen.findByRole("link", { name: "https://github.com/acme/repo/pull/3" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Abrir PR no GitHub" })).not.toBeInTheDocument();
+  });
+
+  it("shows the PR error returned by the API", async () => {
+    mockFinalized({});
+    vi.mocked(api.createPullRequest).mockRejectedValue(new Error("GitHub integration is disabled"));
+    renderDetailRoute();
+    fireEvent.click(await screen.findByRole("button", { name: "Abrir PR no GitHub" }));
+    expect(await screen.findByText("GitHub integration is disabled")).toBeInTheDocument();
+  });
 });
