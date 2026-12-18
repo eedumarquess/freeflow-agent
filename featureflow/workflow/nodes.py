@@ -8,12 +8,19 @@ from pathlib import Path
 from typing import Any, Callable
 
 from featureflow.artifacts import append_command_logs_to_run_report, create_run_artifacts
-from featureflow.config import get_allowed_write_roots, get_llm_config
+from featureflow.config import (
+    DEFAULT_TEST_COMMAND,
+    get_allowed_command_prefixes,
+    get_allowed_commands,
+    get_allowed_write_roots,
+    get_llm_config,
+    get_tests_config,
+)
 from featureflow.contracts import validate_change_request
 from featureflow.fs_ops import apply_patch, configure_run_logging, inspect_patch_limits
-from featureflow.git_ops import ensure_agent_branch, get_current_diff, get_status_porcelain
+from featureflow.git_ops import ensure_agent_branch, get_changed_files, get_current_diff, get_status_porcelain
 from featureflow.llm.service import generate_plan, generate_proposed_steps
-from featureflow.shell import run_command
+from featureflow.shell import is_command_allowed, run_command
 from featureflow.storage import (
     STATUS_FAILED,
     STATUS_FINALIZED,
@@ -30,6 +37,7 @@ from featureflow.storage import (
     read_run,
     write_run,
 )
+from featureflow.test_selection import SelectionResult, select_affected_tests
 from featureflow.telemetry import append_node_event, write_metrics_json
 from featureflow.time_utils import utc_now_iso
 
@@ -433,6 +441,55 @@ def apply_changes_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]
     return state.model_dump()
 
 
+def _full_suite_command(allowed_commands: list[list[str]], configured: list[str] | None) -> list[str]:
+    if configured and configured in allowed_commands:
+        return list(configured)
+    # Prefer cross-platform "python -m pytest -q" when allowed (Windows often lacks pytest on PATH)
+    for candidate in (DEFAULT_TEST_COMMAND, ["pytest", "-q"]):
+        if candidate in allowed_commands:
+            return list(candidate)
+    if configured:
+        return list(configured)
+    return allowed_commands[0] if allowed_commands else ["pytest", "-q"]
+
+
+def _changed_files_for_selection(state: RunGraphState, ctx: NodeContext) -> list[str]:
+    if state.edits.applied_files:
+        return list(state.edits.applied_files)
+    try:
+        return get_changed_files(ctx.repo_root)
+    except RuntimeError:
+        return []
+
+
+def _select_test_command(
+    state: RunGraphState,
+    ctx: NodeContext,
+    allowed_commands: list[list[str]],
+    allowed_prefixes: list[list[str]],
+) -> tuple[list[str], SelectionResult]:
+    tests_cfg = get_tests_config(ctx.cfg)
+    full_cmd = _full_suite_command(allowed_commands, tests_cfg["command"])
+    if tests_cfg["selection"] != "affected":
+        return full_cmd, SelectionResult(mode="all", reason="Test selection disabled (tests.selection: all).")
+
+    selection = select_affected_tests(ctx.repo_root, _changed_files_for_selection(state, ctx))
+    if selection.mode != "affected":
+        return full_cmd, selection
+
+    base = tests_cfg["command"] or DEFAULT_TEST_COMMAND
+    candidate = [*base, *selection.tests]
+    if not is_command_allowed(candidate, allowed_commands, allowed_prefixes):
+        return full_cmd, SelectionResult(
+            mode="all",
+            reason=(
+                f"Selected tests could not run: {base} is not in security.allowed_command_prefixes "
+                "(allowlist); running the full suite."
+            ),
+        )
+    return candidate, selection
+
+
 def run_tests_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     state = _load_state(data, ctx)
     state.status_meta.last_node = "RUN_TESTS"
@@ -440,14 +497,11 @@ def run_tests_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     state.status = STATUS_TESTS_RUNNING
     _persist_state(state, ctx)
 
-    allowed_commands = ctx.cfg.get("security", {}).get("allowed_commands", [])
+    allowed_commands = get_allowed_commands(ctx.cfg)
+    allowed_prefixes = get_allowed_command_prefixes(ctx.cfg)
     timeout_seconds = int(ctx.cfg.get("runs", {}).get("timeout_seconds", 600))
-    # Prefer cross-platform "python -m pytest -q" when allowed (Windows often lacks pytest on PATH)
-    pytest_cmd = ["python", "-m", "pytest", "-q"]
-    if pytest_cmd not in allowed_commands:
-        pytest_cmd = ["pytest", "-q"]
-    if pytest_cmd not in allowed_commands:
-        pytest_cmd = allowed_commands[0] if allowed_commands else ["pytest", "-q"]
+    pytest_cmd, selection = _select_test_command(state, ctx, allowed_commands, allowed_prefixes)
+    state.tests.selection = selection.to_dict()
     started = time.time()
     try:
         result = run_command(
@@ -458,6 +512,7 @@ def run_tests_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
             timeout_seconds,
             cwd=ctx.repo_root,
             allowed_write_roots=ctx.allowed_roots,
+            allowed_prefixes=allowed_prefixes,
         )
     except PermissionError as exc:
         now = utc_now_iso()
@@ -492,10 +547,13 @@ def run_tests_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     _sync_commands(state, ctx)
     append_command_logs_to_run_report(state.run_id, ctx.outputs_dir, ctx.allowed_roots)
 
+    selection_line = f"Test selection: `{selection.mode}` — {selection.reason}"
+    if selection.tests:
+        selection_line += "\n" + "\n".join(f"- `{path}`" for path in selection.tests)
     _append_markdown(
         Path(state.artifacts.run_report_path),
         "Node RUN_TESTS",
-        f"Exit code: {exit_code}\nStdout:\n{state.tests.last_stdout}\nStderr:\n{state.tests.last_stderr}",
+        f"{selection_line}\nExit code: {exit_code}\nStdout:\n{state.tests.last_stdout}\nStderr:\n{state.tests.last_stderr}",
     )
     _persist_state(state, ctx)
     return state.model_dump()

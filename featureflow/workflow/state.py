@@ -61,6 +61,7 @@ class TestsState(BaseModel):
     failures: list[str] = Field(default_factory=list)
     last_stdout: str = ""
     last_stderr: str = ""
+    selection: dict[str, Any] = Field(default_factory=dict)
 
 
 class RiskState(BaseModel):

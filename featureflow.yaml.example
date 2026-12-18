@@ -4,12 +4,21 @@ runs:
   outputs_dir: "outputs/runs"
   max_iters: 3
   timeout_seconds: 600
+tests:
+  # all: always run the full suite | affected: run only tests that import the changed files
+  # (static import map; falls back to the full suite when config files change or nothing maps)
+  selection: "all"
+  command: ["python", "-m", "pytest", "-q"]
 security:
   allowed_commands:
     - ["pytest", "-q"]
     - ["python", "-m", "pytest", "-q"]
     - ["git", "diff"]
     - ["git", "status", "--porcelain"]
+  # Prefixes that may only be extended with repo-relative paths (no flags, no "..", no absolute paths).
+  # Needed by tests.selection=affected and by quality plugins on changed files.
+  allowed_command_prefixes:
+    - ["python", "-m", "pytest", "-q"]
   allowed_write_roots:
     - "featureflow"
     - "tests"
