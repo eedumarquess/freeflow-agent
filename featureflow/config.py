@@ -18,6 +18,11 @@ DEFAULT_LLM_CONFIG = {
     "max_repo_tree_entries": 250,
     "max_diff_chars": 12000,
     "max_key_file_chars": 6000,
+    # Code generation only (other LLM calls use timeout_seconds and no output cap).
+    "codegen_timeout_seconds": 180,
+    "max_output_tokens": 8192,
+    "max_codegen_input_chars": 60000,
+    "ollama_num_ctx": 32768,
 }
 
 SUPPORTED_LLM_PROVIDERS = ("openai", "anthropic", "gemini", "ollama")
@@ -118,6 +123,9 @@ def get_llm_config(cfg: dict[str, Any]) -> dict[str, Any]:
         1,
         _to_int(merged.get("max_key_file_chars"), DEFAULT_LLM_CONFIG["max_key_file_chars"]),
     )
+    for key in ("codegen_timeout_seconds", "max_output_tokens", "max_codegen_input_chars", "ollama_num_ctx"):
+        value = _to_int(merged.get(key), DEFAULT_LLM_CONFIG[key])
+        merged[key] = value if value > 0 else DEFAULT_LLM_CONFIG[key]
     return merged
 
 

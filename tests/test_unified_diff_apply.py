@@ -5,7 +5,7 @@ from pathlib import Path
 import pytest
 
 from featureflow.errors import PatchApplyError
-from featureflow.fs_ops import apply_patch
+from featureflow.fs_ops import apply_patch, inspect_patch_limits
 from featureflow.unified_diff import apply_hunks, parse_unified_diff
 
 
@@ -74,3 +74,23 @@ def test_apply_patch_preserves_line_endings(tmp_path: Path, monkeypatch: pytest.
     apply_patch(tmp_path, "--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,2 @@\n a\n-b\n+c\n")
 
     assert target.read_bytes() == eol.join([b"a", b"c", b""])
+
+
+# Characters str.splitlines() treats as line breaks but that are ordinary file content.
+_NOT_LINE_BREAKS = ["\x0b", "\x0c", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029", "\r"]
+
+
+@pytest.mark.parametrize("char", _NOT_LINE_BREAKS, ids=[f"U+{ord(c):04X}" for c in _NOT_LINE_BREAKS])
+def test_only_newline_separates_lines(char: str) -> None:
+    diff = f"--- a/x.py\n+++ b/x.py\n@@ -1,2 +1,2 @@\n a{char}b\n-c\n+d{char}e\n"
+
+    assert _apply(f"a{char}b\nc\n", diff) == f"a{char}b\nd{char}e\n"
+
+
+def test_patch_limits_count_only_newline_separated_lines() -> None:
+    diff = "--- /dev/null\n+++ b/x.py\n@@ -0,0 +1 @@\n+a\x0cb\u2028c\n"
+
+    limits = inspect_patch_limits(diff, cfg={"security": {"fs_ops": {"max_diff_lines": 4}}})
+
+    assert limits["diff_lines"] == 4
+    assert limits["violations"] == []

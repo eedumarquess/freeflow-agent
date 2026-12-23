@@ -16,3 +16,7 @@ class DiffTooLargeError(Exception):
 class PatchApplyError(Exception):
     pass
 
+
+class PatchBuildError(Exception):
+    pass
+

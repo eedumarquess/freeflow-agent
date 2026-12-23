@@ -9,7 +9,7 @@ from pydantic import ValidationError
 
 from featureflow.config import SUPPORTED_LLM_PROVIDERS, get_llm_config
 
-from .models import DiagnosisOutput, PlannerOutput, ProposerOutput, ReviewOutput
+from .models import CodeChangesOutput, DiagnosisOutput, PlannerOutput, ProposerOutput, ReviewOutput
 
 
 class LLMServiceError(RuntimeError):
@@ -110,7 +110,7 @@ def _system_instruction() -> str:
 
 def _build_messages(prompt: str, input_payload: dict[str, Any]) -> list:
     """Build [system, human] messages for any provider (LangChain message types)."""
-    request_json = json.dumps(input_payload, ensure_ascii=True, indent=2)
+    request_json = json.dumps(input_payload, ensure_ascii=False, indent=2)
     try:
         from langchain_core.messages import HumanMessage, SystemMessage
     except Exception as exc:
@@ -119,6 +119,12 @@ def _build_messages(prompt: str, input_payload: dict[str, Any]) -> list:
         SystemMessage(content=_system_instruction()),
         HumanMessage(content=f"{prompt}\n\nInput JSON:\n{request_json}"),
     ]
+
+
+def _output_cap(llm_cfg: dict[str, Any], client_kwarg: str) -> dict[str, int]:
+    """Client kwargs limiting the response size; empty when the call sets no cap."""
+    cap = llm_cfg.get("max_output_tokens")
+    return {client_kwarg: int(cap)} if cap else {}
 
 
 def _invoke_openai(prompt: str, input_payload: dict[str, Any], llm_cfg: dict[str, Any]) -> str:
@@ -139,6 +145,7 @@ def _invoke_openai(prompt: str, input_payload: dict[str, Any], llm_cfg: dict[str
         temperature=temperature,
         timeout=timeout_seconds,
         api_key=api_key,
+        **_output_cap(llm_cfg, "max_tokens"),
     )
     response = client.invoke(_build_messages(prompt, input_payload))
     return _response_to_text(response)
@@ -162,6 +169,7 @@ def _invoke_anthropic(prompt: str, input_payload: dict[str, Any], llm_cfg: dict[
         temperature=temperature,
         timeout=timeout_seconds,
         api_key=api_key,
+        **_output_cap(llm_cfg, "max_tokens"),
     )
     response = client.invoke(_build_messages(prompt, input_payload))
     return _response_to_text(response)
@@ -185,6 +193,7 @@ def _invoke_gemini(prompt: str, input_payload: dict[str, Any], llm_cfg: dict[str
         temperature=temperature,
         timeout=timeout_seconds,
         api_key=api_key,
+        **_output_cap(llm_cfg, "max_output_tokens"),
     )
     response = client.invoke(_build_messages(prompt, input_payload))
     return _response_to_text(response)
@@ -203,11 +212,17 @@ def _invoke_ollama(prompt: str, input_payload: dict[str, Any], llm_cfg: dict[str
     model_name = str(llm_cfg.get("model", "llama3.2"))
     timeout_seconds = int(llm_cfg.get("timeout_seconds", 30))
     temperature = float(llm_cfg.get("temperature", 0.0))
+    codegen_kwargs: dict[str, Any] = _output_cap(llm_cfg, "num_predict")
+    if codegen_kwargs:
+        codegen_kwargs["num_ctx"] = int(llm_cfg["ollama_num_ctx"])
+        # ChatOllama ignores ``timeout``; its HTTP client only honours client_kwargs.
+        codegen_kwargs["client_kwargs"] = {"timeout": timeout_seconds}
     client = ChatOllama(
         model=model_name,
         temperature=temperature,
         base_url=base_url,
         timeout=timeout_seconds,
+        **codegen_kwargs,
     )
     response = client.invoke(_build_messages(prompt, input_payload))
     return _response_to_text(response)
@@ -221,7 +236,13 @@ _PROVIDER_INVOKERS: dict[str, Callable[..., str]] = {
 }
 
 
-def _invoke_llm(prompt_name: str, input_payload: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
+def _invoke_llm(
+    prompt_name: str,
+    input_payload: dict[str, Any],
+    cfg: dict[str, Any],
+    *,
+    codegen: bool = False,
+) -> dict[str, Any]:
     llm_cfg = get_llm_config(cfg)
     if not llm_cfg["enabled"]:
         raise LLMServiceError("LLM is disabled")
@@ -233,6 +254,11 @@ def _invoke_llm(prompt_name: str, input_payload: dict[str, Any], cfg: dict[str, 
     invoker = _PROVIDER_INVOKERS.get(provider)
     if not invoker:
         raise LLMServiceError(f"Unsupported LLM provider: {provider}")
+
+    if codegen:
+        llm_cfg["timeout_seconds"] = llm_cfg["codegen_timeout_seconds"]
+    else:
+        llm_cfg["max_output_tokens"] = None
 
     prompt = _read_prompt(prompt_name)
     raw = invoker(prompt, input_payload, llm_cfg)
@@ -269,6 +295,34 @@ def generate_proposed_steps(
         return ProposerOutput.model_validate(raw)
     except ValidationError as exc:
         raise LLMServiceError(f"Proposer response validation failed: {exc}") from exc
+
+
+def generate_code_changes(
+    story: str,
+    change_request_md: str,
+    test_plan_md: str,
+    steps: list[dict[str, Any]],
+    files: dict[str, str | None],
+    cfg: dict[str, Any],
+    feedback: str = "",
+) -> CodeChangesOutput:
+    """Ask for edits/new files. ``files`` maps path to full content (None: to be created).
+
+    Nothing is truncated here: edits need the exact text, so the caller enforces the budget.
+    """
+    input_payload = {
+        "story": story,
+        "change_request_md": change_request_md,
+        "test_plan_md": test_plan_md,
+        "steps": steps,
+        "files": files,
+        "feedback": feedback,
+    }
+    raw = _invoke_llm("coder.md", input_payload, cfg, codegen=True)
+    try:
+        return CodeChangesOutput.model_validate(raw)
+    except ValidationError as exc:
+        raise LLMServiceError(f"Code changes response validation failed: {exc}") from exc
 
 
 def generate_diagnosis(

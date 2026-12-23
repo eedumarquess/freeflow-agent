@@ -62,8 +62,25 @@ def _read_hunk_body(lines: list[str], i: int, old_count: int, new_count: int) ->
     return body, i
 
 
+def split_lines(text: str) -> list[str]:
+    """Lines of ``text`` without terminators; only "\\n" (or "\\r\\n") ends a line.
+
+    str.splitlines() also breaks on form feed, U+2028 and others, which are file content.
+    """
+    *terminated, last = text.split("\n")
+    lines = [line.removesuffix("\r") for line in terminated]
+    if last:
+        lines.append(last)
+    return lines
+
+
+def line_ending(text: str) -> str:
+    """Line ending style of ``text``: CRLF if it has any, else LF."""
+    return "\r\n" if "\r\n" in text else "\n"
+
+
 def parse_unified_diff(text: str) -> list[FilePatch]:
-    lines = text.splitlines()
+    lines = split_lines(text)
     for line in lines:
         if line.startswith("GIT binary patch") or line.startswith("Binary files "):
             raise PatchApplyError("Binary patches are not supported")
@@ -157,8 +174,8 @@ def _trailing_newline(original: str, hunks: list[Hunk]) -> bool:
 
 def apply_hunks(original: str, hunks: list[Hunk]) -> str:
     """Apply hunks to ``original``, keeping its line ending style (LF or CRLF)."""
-    eol = "\r\n" if "\r\n" in original else "\n"
-    lines = original.splitlines()
+    eol = line_ending(original)
+    lines = split_lines(original)
     delta = 0
 
     for hunk in hunks:
