@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -124,12 +125,40 @@ def _file_diff(rel: str, kind: str, original: str, new: str) -> str:
     return diff or f"--- {fromfile}\n+++ b/{rel}\n"
 
 
+def _syntax_error(source: str) -> str:
+    """Why ``source`` is not valid Python, or "". It is compiled, never executed."""
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            compile(source.removeprefix("\ufeff"), "<generated>", "exec", dont_inherit=True)
+    except SyntaxError as exc:
+        return f"{exc.msg} (line {exc.lineno})"
+    except (ValueError, RecursionError, MemoryError) as exc:
+        return type(exc).__name__
+    return ""
+
+
+def _check_content(rel: str, original: str, new: str) -> None:
+    """Refuse content that is surely broken, so the model can retry before a human reviews it."""
+    # JSON reads "\\b" as a backspace: a model that meant a regex word boundary writes it by mistake.
+    if "\b" in new and "\b" not in original:
+        raise PatchBuildError(
+            f"{rel}: the new content has a backspace character (U+0008); "
+            "inside JSON a backslash is written twice"
+        )
+    if rel.lower().endswith(".py"):
+        error = _syntax_error(new)
+        # A file that was already broken may need more than one round to be fixed.
+        if error and not _syntax_error(original):
+            raise PatchBuildError(f"{rel}: the new content is not valid Python: {error}")
+
+
 def _plan_file(change: FileChange, rel: str, abs_path: Path, max_file_bytes: int) -> _PlannedFile:
     if change.action == "create":
         # An existing empty file has no text for an edit to match, so "create" fills it.
         is_empty_file = abs_path.is_file() and abs_path.stat().st_size == 0
         if abs_path.exists() and not is_empty_file:
-            raise PatchBuildError(f"{rel}: cannot create, it already exists")
+            raise PatchBuildError(f'{rel}: cannot create, it already exists; use "modify" with "edits"')
         kind = "modify" if is_empty_file else "add"
         original = diff_base = ""
         new = expected = _to_lf(change.content or "")
@@ -145,7 +174,11 @@ def _plan_file(change: FileChange, rel: str, abs_path: Path, max_file_bytes: int
             raise PatchBuildError(f"{rel}: file mixes LF and CRLF line endings; patching would rewrite them")
         new = _apply_edits(diff_base, change.edits or [], rel)
         if new == diff_base:
-            raise PatchBuildError(f"{rel}: the edits do not change the file")
+            raise PatchBuildError(
+                f"{rel}: the edits do not change the file (new_text is the same as old_text). "
+                "To add lines, such as a missing import, repeat an existing line in new_text "
+                "together with the added ones."
+            )
         expected = new.replace("\n", eol)
 
     try:
@@ -154,6 +187,7 @@ def _plan_file(change: FileChange, rel: str, abs_path: Path, max_file_bytes: int
         raise PatchBuildError(f"{rel}: new content is not valid Unicode text") from exc
     if size > max_file_bytes:
         raise PatchBuildError(f"{rel}: resulting file is too large ({size} bytes, limit {max_file_bytes})")
+    _check_content(rel, diff_base, new)
     return _PlannedFile(rel, kind, original, expected, _file_diff(rel, kind, diff_base, new))
 
 

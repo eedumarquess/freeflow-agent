@@ -34,11 +34,13 @@ Hard requirements:
 - "modify" takes "edits" and no "content". Use it only for files whose content was sent to you in "files".
 - "create" takes "content" (the whole file) and no "edits". Use it only for files that do not exist yet or are empty (sent as "").
 - "old_text" must be copied literally from the file, including indentation and blank lines, must not be empty, and must occur exactly once in that file. Include enough surrounding lines to make it unique.
+- "new_text" must differ from "old_text": never return an edit that leaves the file as it is. To add lines (for example a missing import), put an existing line in "old_text" and repeat it in "new_text" together with the added lines.
 - Edits of one file are applied in order, each one to the result of the previous ones.
 - A file sent as an empty string has no text to edit: fill it with "create".
 - List each path only once, with all of its edits together.
 - Keep "path" relative to the repository root, with "/" separators. No absolute paths and no "..".
 - Create new files only inside the folders used by "files" and "steps".
+- Inside a JSON string write every backslash of the code twice: the regex \b\w+ is "\\b\\w+". The code must be syntactically valid.
 - Write "\n" line breaks; the original line ending style of each file is kept automatically.
 - Include the tests described in the test plan.
 - Keep the change small: no unrelated refactoring or reformatting.

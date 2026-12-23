@@ -227,7 +227,6 @@ def _invoke_ollama(prompt: str, input_payload: dict[str, Any], llm_cfg: dict[str
     temperature = float(llm_cfg.get("temperature", 0.0))
     codegen_kwargs: dict[str, Any] = _output_cap(llm_cfg, "num_predict")
     if codegen_kwargs:
-        codegen_kwargs["num_ctx"] = int(llm_cfg["ollama_num_ctx"])
         # ChatOllama ignores ``timeout``; its HTTP client only honours client_kwargs.
         codegen_kwargs["client_kwargs"] = {"timeout": timeout_seconds}
     client = ChatOllama(
@@ -235,6 +234,11 @@ def _invoke_ollama(prompt: str, input_payload: dict[str, Any], llm_cfg: dict[str
         temperature=temperature,
         base_url=base_url,
         timeout=timeout_seconds,
+        # For every call: Ollama's own default (4096 on small GPUs) silently cuts the prompt,
+        # and changing the size between calls reloads the model.
+        num_ctx=int(llm_cfg["ollama_num_ctx"]),
+        # Every prompt asks for a JSON object; small models break the syntax otherwise.
+        format="json",
         **codegen_kwargs,
     )
     response = client.invoke(_build_messages(prompt, input_payload))

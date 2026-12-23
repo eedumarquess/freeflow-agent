@@ -533,3 +533,86 @@ def test_env_symlink_is_treated_as_secret_by_the_name_requested(
     _generate(repo, "src/.env")
 
     assert calls[0]["files"] == {}
+
+
+def test_an_edit_that_changes_nothing_is_explained_to_the_model(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Seen with a local model: to add a missing import it sent new_text equal to old_text.
+    _write(repo, "src/a.py", b"a = 1\n")
+    calls = _fake_llm(monkeypatch, [_modify("src/a.py", ("a = 1\n", "a = 1\n"))])
+
+    with pytest.raises(errors.PatchBuildError):
+        _generate(repo, "src/a.py")
+
+    assert "new_text" in calls[1]["feedback"]
+    assert "import" in calls[1]["feedback"]
+
+
+def test_creating_an_existing_file_tells_the_model_to_modify_it(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Seen with a local model: it sent "create" for a test file it had been given.
+    _write(repo, "src/a.py", b"a = 1\n")
+    calls = _fake_llm(monkeypatch, [_create("src/a.py")])
+
+    with pytest.raises(errors.PatchBuildError):
+        _generate(repo, "src/a.py")
+
+    assert '"modify"' in calls[1]["feedback"]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        _modify("src/a.py", ("a = 1\n", "a = r'x\\'\"\n")),
+        _create("src/new.py", "def broken(:\n    pass\n"),
+    ],
+    ids=["modify", "create"],
+)
+def test_python_that_does_not_compile_never_becomes_a_patch(
+    repo: Path, monkeypatch: pytest.MonkeyPatch, change: dict
+) -> None:
+    # Seen with a local model: the patch reached the PATCH gate with an unterminated string.
+    _write(repo, "src/a.py", b"a = 1\n")
+    calls = _fake_llm(monkeypatch, [change])
+
+    with pytest.raises(errors.PatchBuildError):
+        _generate(repo, "src/a.py", "src/new.py")
+
+    assert "not valid Python" in calls[1]["feedback"]
+    assert "line 1" in calls[1]["feedback"]
+
+
+def test_a_file_that_was_already_broken_can_still_be_edited(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write(repo, "src/a.py", b"def broken(:\n    pass\nx = 1\n")
+    _fake_llm(monkeypatch, [_modify("src/a.py", ("x = 1\n", "x = 2\n"))])
+
+    assert "+x = 2" in _generate(repo, "src/a.py").patch_text
+
+
+def test_python_syntax_is_only_checked_for_python_files(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake_llm(monkeypatch, [_create("src/notes.txt", "def broken(:\n")])
+
+    assert "+def broken(:" in _generate(repo, "src/notes.txt").patch_text
+
+
+def test_a_new_control_character_is_refused_and_explained(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # JSON "\b" is a backspace, not the regex word boundary the model meant.
+    _write(repo, "src/a.py", b"a = 1\n")
+    calls = _fake_llm(monkeypatch, [_modify("src/a.py", ("a = 1\n", "a = r'\x08word'\n"))])
+
+    with pytest.raises(errors.PatchBuildError):
+        _generate(repo, "src/a.py")
+
+    assert "U+0008" in calls[1]["feedback"]
+    assert "backslash" in calls[1]["feedback"]
+
+
+def test_control_characters_already_in_the_file_are_kept(repo: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    _write(repo, "src/a.py", b"a = '\x1b[0m'\nb = 1\n")
+    _fake_llm(monkeypatch, [_modify("src/a.py", ("b = 1\n", "b = 2\n"))])
+
+    assert "+b = 2" in _generate(repo, "src/a.py").patch_text

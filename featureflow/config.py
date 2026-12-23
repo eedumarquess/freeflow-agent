@@ -18,7 +18,8 @@ DEFAULT_LLM_CONFIG = {
     "max_repo_tree_entries": 250,
     "max_diff_chars": 12000,
     "max_key_file_chars": 6000,
-    # Code generation only (other LLM calls use timeout_seconds and no output cap).
+    # Code generation only (other LLM calls use timeout_seconds and no output cap);
+    # ollama_num_ctx is the exception and applies to every Ollama call.
     "codegen_timeout_seconds": 180,
     "max_output_tokens": 8192,
     "max_codegen_input_chars": 60000,

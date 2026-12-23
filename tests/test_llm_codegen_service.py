@@ -295,8 +295,9 @@ def test_invoker_without_output_cap_builds_client_as_before(
 
     llm_service._PROVIDER_INVOKERS[provider]("prompt", {}, _client_cfg(provider))
 
-    connection = "base_url" if provider == "ollama" else "api_key"
-    assert set(kwargs) == {"model", "temperature", "timeout", connection}
+    # Ollama always gets num_ctx: its default (4096 on small GPUs) silently cuts the prompt.
+    connection = {"base_url", "num_ctx", "format"} if provider == "ollama" else {"api_key"}
+    assert set(kwargs) == {"model", "temperature", "timeout", *connection}
 
 
 def test_codegen_limits_reach_the_real_client(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -314,5 +315,8 @@ def test_plan_call_does_not_cap_the_real_client(monkeypatch: pytest.MonkeyPatch)
 
     llm_service.generate_plan("story", {}, _cfg(provider="ollama", max_output_tokens=1234))
 
-    assert set(kwargs) == {"model", "temperature", "timeout", "base_url"}
+    assert set(kwargs) == {"model", "temperature", "timeout", "base_url", "num_ctx", "format"}
     assert kwargs["timeout"] == 30
+    assert kwargs["num_ctx"] == 32768
+    # Small models often emit invalid JSON (unescaped backslashes) unless constrained.
+    assert kwargs["format"] == "json"

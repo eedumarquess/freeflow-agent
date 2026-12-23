@@ -48,6 +48,15 @@ security:
 #   premium:  + DIAGNOSE (failure analysis) and REVIEW (diff review), premium_model if set
 # Per run: python -m cli.main run "story" --mode cheap   (or "mode" in POST /runs)
 # Every LLM call is recorded in run.json under llm_usage.
+#
+# Code generation (opt-in, see README "LLM code generation"): with llm.generate_patch: true the
+# LLM writes the patch, shown at the PATCH gate and applied only after approval. Failing tests
+# get a new proposal, up to runs.max_iters.
+#   generate_patch: false
+#   codegen_timeout_seconds: 180    # code generation calls only
+#   max_output_tokens: 8192
+#   max_codegen_input_chars: 60000  # total size of the files sent
+#   ollama_num_ctx: 32768           # Ollama context window, used by every call
 # Supported providers: openai | anthropic | gemini | ollama
 #
 # Example: Ollama (local, no API key) — uncomment and use:
@@ -55,7 +64,8 @@ security:
 #   enabled: true
 #   mode: "standard"
 #   provider: "ollama"
-#   model: "llama3.2"
+#   model: "qwen2.5:7b"
+#   generate_patch: true
 #   base_url: "http://localhost:11434"
 #   timeout_seconds: 30
 #   temperature: 0
