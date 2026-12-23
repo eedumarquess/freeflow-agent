@@ -315,7 +315,7 @@ def _fake_llm(monkeypatch: pytest.MonkeyPatch, *responses: object) -> list[dict]
     """Each response is a list of change dicts or an exception; the last one repeats."""
     calls: list[dict] = []
 
-    def _generate_code_changes(story, change_request_md, test_plan_md, steps, files, cfg, feedback=""):
+    def _generate_code_changes(story, change_request_md, test_plan_md, steps, files, cfg, feedback="", failure=None):
         calls.append({"story": story, "steps": steps, "files": dict(files), "feedback": feedback})
         response = responses[min(len(calls), len(responses)) - 1]
         if isinstance(response, BaseException):

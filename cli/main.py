@@ -19,6 +19,7 @@ from featureflow.fs_ops import apply_patch, configure_run_logging, inspect_patch
 from featureflow.github_pr import PullRequestError, publish_pull_request
 from featureflow.ids import generate_run_id
 from featureflow.llm.modes import MODES
+from featureflow.patch_builder import is_secret_name
 from featureflow.shell import run_command
 from featureflow.storage import (
     GATE_FINAL,
@@ -45,6 +46,7 @@ from featureflow.storage import (
 )
 from featureflow.time_utils import utc_now_iso
 from featureflow.workflow.engine import advance_until_pause_or_end
+from featureflow.workflow.state import append_applied_diff
 
 app = typer.Typer(add_completion=False)
 
@@ -98,6 +100,8 @@ def _run_tests_for_run(
         "stderr": result["stderr"],
     }
     data["status"] = STATUS_TESTS_PASSED if result["exit_code"] == 0 else STATUS_TESTS_FAILED
+    # From an earlier round: DIAGNOSE would report it instead of these test results.
+    data["quality"] = {}
     write_run(run_id, outputs_dir, data, allowed_roots)
     return data
 
@@ -128,12 +132,18 @@ def _echo_untrusted(text: str) -> None:
 
 def _print_patch_review(run_id: str, outputs_dir: str) -> None:
     """Show what approving the PATCH gate will apply."""
-    edits = read_run(run_id, outputs_dir).get("edits")
-    edits = edits if isinstance(edits, dict) else {}
+    data = read_run(run_id, outputs_dir)
+    edits = data.get("edits") if isinstance(data.get("edits"), dict) else {}
     patch_text = str(edits.get("patch_text") or "")
     if patch_text:
         _echo_untrusted(f"Proposed patch: {Path(outputs_dir) / run_id / PATCH_FILENAME}")
         _echo_untrusted(patch_text.removesuffix("\n"))
+        if data.get("loop_iters"):
+            limits = data.get("limits") if isinstance(data.get("limits"), dict) else {}
+            _echo_untrusted(
+                f"Tests or quality checks failed: this is fix attempt {data['loop_iters']} "
+                f"of {limits.get('max_iters', '?')}."
+            )
     if edits.get("patch_note"):
         _echo_untrusted(str(edits["patch_note"]))
 
@@ -364,11 +374,15 @@ def apply(
     run_data = read_run(run_id, outputs_dir)
     edits = run_data.get("edits") if isinstance(run_data.get("edits"), dict) else {}
     previous_files = list(edits.get("applied_files") or [])
-    # A generated patch is pending (never applied) while no file has been applied.
-    replaced_pending_patch = bool(edits.get("patch_text")) and not previous_files
+    # At the PATCH gate, patch_text is a proposal that was never applied.
+    replaced_pending_patch = status == STATUS_WAITING_APPROVAL_PATCH and bool(edits.get("patch_text"))
     applied_files = list(dict.fromkeys([*previous_files, *changed_files]))
     run_data["applied_files"] = applied_files
     edits["applied_files"] = applied_files
+    # applied_diff is stored in run.json and sent to the provider by the premium review.
+    secrets = [path for path in changed_files if is_secret_name(Path(path).name)]
+    recorded = f"# Manual patch omitted: it changes {', '.join(secrets)}\n" if secrets else unified_diff_text
+    edits["applied_diff"] = append_applied_diff(str(edits.get("applied_diff") or ""), recorded)
     edits["patch_text"] = ""
     edits["patch_note"] = ""
     run_data["edits"] = edits

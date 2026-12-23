@@ -34,6 +34,19 @@ def _truncate_text(value: Any, max_chars: int) -> str:
     return text[:max_chars]
 
 
+def _truncate_middle(value: Any, max_chars: int) -> str:
+    """Cut the middle out: in an accumulated diff the latest fix is at the end."""
+    text = str(value or "")
+    if len(text) <= max_chars:
+        return text
+    marker = "\n[... truncated: middle omitted ...]\n"
+    keep = max_chars - len(marker)
+    if keep <= 0:
+        return text[-max_chars:]
+    head = keep // 2
+    return text[:head] + marker + text[head - keep :]
+
+
 def _build_context_payload(context_dict: dict[str, Any], cfg: dict[str, Any]) -> dict[str, Any]:
     repo_tree_raw = context_dict.get("repo_tree")
     repo_tree = repo_tree_raw if isinstance(repo_tree_raw, list) else []
@@ -305,6 +318,7 @@ def generate_code_changes(
     files: dict[str, str | None],
     cfg: dict[str, Any],
     feedback: str = "",
+    failure: dict[str, Any] | None = None,
 ) -> CodeChangesOutput:
     """Ask for edits/new files. ``files`` maps path to full content (None: to be created).
 
@@ -317,6 +331,7 @@ def generate_code_changes(
         "steps": steps,
         "files": files,
         "feedback": feedback,
+        "failure": failure,
     }
     raw = _invoke_llm("coder.md", input_payload, cfg, codegen=True)
     try:
@@ -362,7 +377,7 @@ def generate_review(
     input_payload = {
         "story": story,
         "change_request_md": _truncate_text(change_request_md, int(llm_cfg["max_key_file_chars"])),
-        "diff": _truncate_text(diff, int(llm_cfg["max_diff_chars"])),
+        "diff": _truncate_middle(diff, int(llm_cfg["max_diff_chars"])),
         "test_summary": _truncate_text(test_summary, 2000),
     }
     raw = _invoke_llm("reviewer.md", input_payload, cfg)

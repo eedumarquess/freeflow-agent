@@ -126,7 +126,9 @@ def test_patch_is_shown_at_the_gate_and_applied_only_after_approval(
     assert scenario.read("src/calc.py") == CALC_AFTER
     assert scenario.read("src/extra.py") == NEW_FILE
     assert data["edits"]["applied_files"] == ["src/calc.py", "src/extra.py"]
-    assert data["edits"]["patch_text"] == patch
+    # fase3 S1: an applied patch is no longer pending.
+    assert data["edits"]["patch_text"] == ""
+    assert data["edits"].get("applied_diff") == patch
     assert scenario.code_calls == 1
 
 
@@ -136,17 +138,24 @@ def test_failing_tests_return_to_the_patch_gate_without_reapplying(
     scenario = Scenario(tmp_path, monkeypatch)
     scenario.reach_patch_gate()
     scenario.test_exit_code = 1
+    fix = {"path": "src/extra.py", "action": "modify", "edits": [{"old_text": "x * 3", "new_text": "3 * x"}]}
+
+    def _fix_changes(*_args: Any, **_kwargs: Any) -> CodeChangesOutput:
+        scenario.code_calls += 1
+        return CodeChangesOutput.model_validate({"files": [fix]})
+
     scenario.approve("patch")
+    monkeypatch.setattr(patch_builder, "generate_code_changes", _fix_changes)
 
     data = scenario.advance()
 
+    # fase3 S3: the failure gets a new patch, pending approval.
     assert data["status"] == STATUS_WAITING_APPROVAL_PATCH
     assert data["loop_iters"] == 1
-    assert data["edits"]["patch_text"] == ""
-    assert data["edits"]["patch_note"].startswith("The generated patch is already applied")
-    assert data["edits"]["patch_note"] in data["status_meta"]["message"]
-    assert (scenario.project.run_dir(RUN_ID) / "patch.diff").exists()
-    assert scenario.code_calls == 1
+    assert "+    return 3 * x" in data["edits"]["patch_text"], data["edits"]["patch_note"]
+    assert data["edits"]["patch_note"] == ""
+    assert scenario.read("src/extra.py") == NEW_FILE
+    assert scenario.code_calls == 2
 
     scenario.test_exit_code = 0
     scenario.approve("patch")
@@ -155,7 +164,7 @@ def test_failing_tests_return_to_the_patch_gate_without_reapplying(
     assert data["status"] == STATUS_WAITING_APPROVAL_FINAL, data["status_meta"]["message"]
     assert scenario.test_runs == 2
     assert scenario.read("src/calc.py") == CALC_AFTER
-    assert scenario.read("src/extra.py") == NEW_FILE
+    assert scenario.read("src/extra.py") == NEW_FILE.replace("x * 3", "3 * x")
     assert data["edits"]["applied_files"] == ["src/calc.py", "src/extra.py"]
 
 

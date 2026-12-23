@@ -170,6 +170,7 @@ def test_generate_code_changes_sends_coder_prompt_and_untruncated_files(monkeypa
         "steps": steps,
         "files": {"src/a.py": big_content, "src/new.py": None},
         "feedback": "old_text not found",
+        "failure": None,
     }
 
 

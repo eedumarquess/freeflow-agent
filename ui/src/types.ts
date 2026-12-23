@@ -60,6 +60,7 @@ export interface RunData {
   edits?: {
     patch_text?: string;
     patch_note?: string;
+    applied_diff?: string;
   };
   approvals_state?: {
     pending_gate?: Gate | null;

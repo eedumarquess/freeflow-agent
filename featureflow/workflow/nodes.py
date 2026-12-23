@@ -29,7 +29,7 @@ from featureflow.github_pr import get_github_config, publish_pull_request
 from featureflow.git_ops import ensure_agent_branch, get_changed_files, get_current_diff, get_status_porcelain, list_repo_files
 from featureflow.llm.modes import cfg_for_mode, get_mode_profile, resolve_mode, uses_llm
 from featureflow.llm.service import generate_diagnosis, generate_plan, generate_proposed_steps, generate_review
-from featureflow.patch_builder import generate_patch
+from featureflow.patch_builder import context_path, generate_patch
 from featureflow.quality import run_quality_checks
 from featureflow.shell import is_command_allowed, run_command
 from featureflow.storage import (
@@ -52,7 +52,13 @@ from featureflow.test_selection import SelectionResult, select_affected_tests
 from featureflow.telemetry import append_node_event, write_metrics_json
 from featureflow.time_utils import utc_now_iso
 
-from .state import ProposedStep, RunGraphState, build_graph_state, merge_state_into_run_data
+from .state import (
+    ProposedStep,
+    RunGraphState,
+    append_applied_diff,
+    build_graph_state,
+    merge_state_into_run_data,
+)
 
 
 @dataclass
@@ -348,23 +354,61 @@ def plan_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     return state.model_dump()
 
 
+# A whole run of characters that can be part of a path; matching it whole keeps the scan linear.
+_PATH_TOKEN = re.compile(r"[^\s\"'`:;,=()\[\]{}<>|*?]+")
+# Test output is untrusted and unbounded: cap what gets looked up on disk.
+_MAX_PATH_CHARS = 1024
+_MAX_NAMED_FILES = 500
+_MAX_FAILURE_LINE_CHARS = 1000
+
+
+def _without_ignored(paths: list[str], repo_root: Path) -> list[str]:
+    """Drop what git ignores; outside git, what sits in a dependency or cache folder."""
+    try:
+        # The full listing: _list_repo_files caps it for the prompt.
+        visible = {os.path.normcase(path) for path in list_repo_files(repo_root)}
+    except (RuntimeError, OSError):
+        skipped = _SKIPPED_DIRS | {"site-packages"}
+        return [path for path in paths if skipped.isdisjoint(path.split("/")[:-1])]
+    return [path for path in paths if os.path.normcase(path) in visible]
+
+
+def _fix_context_files(state: RunGraphState, ctx: NodeContext) -> list[str]:
+    """Python files named by the failures, the test output or 'Likely Files', minus the applied ones."""
+    output = "\n".join([*state.tests.failures, state.tests.last_stdout, state.tests.last_stderr])
+    tokens = (match.group().rstrip(".") for match in _PATH_TOKEN.finditer(output))
+    named = dict.fromkeys(t for t in tokens if t.endswith(".py") and len(t) <= _MAX_PATH_CHARS)
+    found: dict[str, str] = {}
+    for raw in [*list(named)[:_MAX_NAMED_FILES], *_likely_files_from_change_request(state.plan.change_request_md)]:
+        rel = context_path(raw, ctx.repo_root, ctx.allowed_roots, ctx.cfg)
+        if rel and rel.endswith(".py"):
+            found.setdefault(os.path.normcase(rel), rel)
+    applied = {os.path.normcase(path) for path in state.edits.applied_files}
+    return _without_ignored([rel for key, rel in found.items() if key not in applied], ctx.repo_root)
+
+
+def _failure_report(state: RunGraphState, max_chars: int) -> dict[str, Any]:
+    # Keep the tail of the output: pytest prints the failure summary last.
+    output = f"{state.tests.last_stdout}\n{state.tests.last_stderr}"
+    return {
+        "failures": [line[:_MAX_FAILURE_LINE_CHARS] for line in state.tests.failures[:50]],
+        "test_output": output[-max_chars:],
+        "diagnosis": state.tests.diagnosis,
+    }
+
+
 _ALREADY_APPLIED_NOTE = (
     "The generated patch is already applied and no new one was generated. Fix with "
     "`python -m cli.main apply`, or approve to run the tests again."
 )
 
 # Proposal sources whose steps name real target files; fallback steps are only a guess.
-_SOURCES_WITH_TARGET_FILES = frozenset({"llm", "plan-likely-files"})
+_SOURCES_WITH_TARGET_FILES = frozenset({"llm", "plan-likely-files", "test-failure-fix"})
 
 
-def _applied_review_steps(state: RunGraphState) -> list[ProposedStep]:
+def _applied_file_steps(state: RunGraphState, intent: str, reason: str) -> list[ProposedStep]:
     return [
-        ProposedStep(
-            id=f"applied-{idx}",
-            file=file_path,
-            intent="review-applied-changes",
-            reason="File already changed in this run; no new change is proposed.",
-        )
+        ProposedStep(id=f"applied-{idx}", file=file_path, intent=intent, reason=reason)
         for idx, file_path in enumerate(state.edits.applied_files, start=1)
     ]
 
@@ -417,15 +461,26 @@ def _new_proposed_steps(state: RunGraphState, ctx: NodeContext) -> tuple[list[Pr
     return valid_steps, "llm", note
 
 
+def _generates_patches(state: RunGraphState, ctx: NodeContext) -> bool:
+    llm_cfg = get_llm_config(cfg_for_mode(ctx.cfg, _mode(state, ctx)))
+    return bool(llm_cfg["enabled"] and llm_cfg["generate_patch"])
+
+
 def _generate_proposal_patch(state: RunGraphState, ctx: NodeContext, proposal_source: str) -> list[str]:
     """Fill edits.patch_text, or edits.patch_note when there is no patch. Returns run-report lines."""
-    mode_cfg = cfg_for_mode(ctx.cfg, _mode(state, ctx))
-    llm_cfg = get_llm_config(mode_cfg)
-    if not (llm_cfg["enabled"] and llm_cfg["generate_patch"]):
+    if not _generates_patches(state, ctx):
         return []
     if proposal_source not in _SOURCES_WITH_TARGET_FILES:
         state.edits.patch_note = "No patch was generated: no target files were identified."
         return [f"- {state.edits.patch_note}"]
+    mode_cfg = cfg_for_mode(ctx.cfg, _mode(state, ctx))
+    fix_inputs: dict[str, Any] = {}
+    if state.tests.failures:
+        fix_inputs["failure"] = _failure_report(state, get_llm_config(mode_cfg)["max_diff_chars"])
+    if proposal_source == "test-failure-fix":
+        context_files = _fix_context_files(state, ctx)
+        if context_files:
+            fix_inputs["context_files"] = context_files
     try:
         patch = generate_patch(
             story=state.inputs.story,
@@ -435,6 +490,7 @@ def _generate_proposal_patch(state: RunGraphState, ctx: NodeContext, proposal_so
             repo_root=ctx.repo_root,
             allowed_roots=ctx.allowed_roots,
             cfg=mode_cfg,
+            **fix_inputs,
         )
     except Exception as exc:
         error = _short_error(exc)
@@ -456,15 +512,18 @@ def _generate_proposal_patch(state: RunGraphState, ctx: NodeContext, proposal_so
 
 def _refresh_pending_patch(state: RunGraphState, ctx: NodeContext, proposal_source: str) -> list[str]:
     """Leave in edits.patch_text only what approving the next PATCH gate may apply."""
-    if state.edits.applied_files:
-        # An applied patch must not stay pending, or approving the gate would apply it again.
-        if state.edits.patch_text:
-            state.edits.patch_text = ""
-            state.edits.patch_note = _ALREADY_APPLIED_NOTE
+    edits = state.edits
+    # Runs saved before applied_diff existed kept the applied patch in patch_text: it must not
+    # stay pending, or approving the gate would apply it again.
+    applied_still_pending = bool(edits.applied_files and edits.patch_text and not edits.applied_diff)
+    if applied_still_pending:
+        edits.applied_diff = append_applied_diff("", edits.patch_text)
+    edits.patch_text = ""
+    if proposal_source == "already-applied":
+        edits.patch_note = _ALREADY_APPLIED_NOTE if applied_still_pending else ""
         return []
-    state.edits.patch_text = ""
-    state.edits.patch_note = ""
-    # A proposal interrupted before run.json was saved may have left its file behind.
+    edits.patch_note = ""
+    # The previous round, or a proposal interrupted before run.json was saved, may have left its file.
     (_run_dir(state) / PATCH_FILENAME).unlink(missing_ok=True)
     return _generate_proposal_patch(state, ctx, proposal_source)
 
@@ -474,12 +533,20 @@ def propose_changes_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, An
     state.status_meta.last_node = "PROPOSE_CHANGES"
     state.status_meta.stage = "changes_proposed"
 
-    if state.edits.applied_files:
-        proposed = _applied_review_steps(state)
+    if not state.edits.applied_files:
+        proposed, proposal_source, proposal_note = _new_proposed_steps(state, ctx)
+    elif state.tests.failures and _generates_patches(state, ctx):
+        proposed = _applied_file_steps(
+            state, "fix-test-failure", "Tests or quality checks failed after this file was changed."
+        )
+        proposal_source = "test-failure-fix"
+        proposal_note = "Tests or quality checks failed; asking the LLM to fix the applied changes."
+    else:
+        proposed = _applied_file_steps(
+            state, "review-applied-changes", "File already changed in this run; no new change is proposed."
+        )
         proposal_source = "already-applied"
         proposal_note = "Changes already applied; reviewing changed files."
-    else:
-        proposed, proposal_source, proposal_note = _new_proposed_steps(state, ctx)
 
     state.edits.proposed_steps = proposed
     state.edits.selected_step_id = proposed[0].id
@@ -517,6 +584,8 @@ def await_approval_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any
         state.status = STATUS_WAITING_APPROVAL_PATCH
         message = "Waiting for PATCH approval."
         if state.edits.patch_text:
+            if state.loop_iters > 0:
+                message += f" This is fix attempt {state.loop_iters} of {state.limits.max_iters}."
             message += f" Review the proposed patch in {PATCH_FILENAME}."
         if state.edits.patch_note:
             message += f" {state.edits.patch_note}"
@@ -583,7 +652,10 @@ def apply_changes_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]
             state.edits.applied_files = list(dict.fromkeys([*state.edits.applied_files, *changed]))
         except Exception as exc:
             return _fail_apply(state, ctx, f"Patch application failed: {exc}")
+        state.edits.applied_diff = append_applied_diff(state.edits.applied_diff, state.edits.patch_text)
 
+    state.edits.patch_text = ""
+    state.edits.patch_note = ""
     state.status = STATUS_TESTS_RUNNING
     append_report_section(
         Path(state.artifacts.run_report_path),
@@ -876,8 +948,8 @@ def review_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
 
     mode = _mode(state, ctx)
     if uses_llm(ctx.cfg, mode, "REVIEW"):
-        # The applied patch comes first: git diff leaves out the files it created.
-        diff = state.edits.patch_text
+        # The applied patches come first: git diff leaves out the files they created.
+        diff = state.edits.applied_diff
         if not diff:
             try:
                 diff = get_current_diff(ctx.repo_root)

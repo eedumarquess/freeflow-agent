@@ -27,11 +27,6 @@ from llm_patch_support import CALC_AFTER, SAMPLE_PATCH, Project, make_project
 # CRLF inside the patch and non-ASCII text: a text-mode write on Windows would alter the bytes.
 EXACT_PATCH = "--- a/src/calc.py\n+++ b/src/calc.py\n@@ -1 +1 @@\n-value = 'a'\r\n+value = 'ação →'\r\n"
 
-ALREADY_APPLIED_NOTE = (
-    "The generated patch is already applied and no new one was generated. Fix with "
-    "`python -m cli.main apply`, or approve to run the tests again."
-)
-
 NO_PATCH_PREFIX = "No patch was generated: "
 
 
@@ -351,7 +346,10 @@ def test_applied_patch_is_cleared_so_it_cannot_be_applied_twice(
 ) -> None:
     project = _project(tmp_path, monkeypatch, generate_patch=flag)
     fake = _install(monkeypatch, FakeGenerator())
-    run_id = _approved_plan(project, edits={"patch_text": SAMPLE_PATCH, "applied_files": ["src/calc.py"]})
+    # fase3 S1: after an apply the patch lives in applied_diff and nothing is pending.
+    run_id = _approved_plan(
+        project, edits={"patch_text": "", "applied_diff": SAMPLE_PATCH, "applied_files": ["src/calc.py"]}
+    )
     patch_file = project.run_dir(run_id) / "patch.diff"
     patch_file.write_bytes(SAMPLE_PATCH.encode("utf-8"))
 
@@ -359,7 +357,8 @@ def test_applied_patch_is_cleared_so_it_cannot_be_applied_twice(
 
     assert fake.calls == []
     assert data["edits"]["patch_text"] == ""
-    assert data["edits"]["patch_note"] == ALREADY_APPLIED_NOTE
+    assert data["edits"]["patch_note"] == ""
+    assert data["edits"].get("applied_diff") == SAMPLE_PATCH
     assert data["edits"]["applied_files"] == ["src/calc.py"]
     assert patch_file.read_bytes() == SAMPLE_PATCH.encode("utf-8")
     reasons = [step["reason"] for step in data["edits"]["proposed_steps"]]

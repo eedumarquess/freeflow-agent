@@ -60,7 +60,9 @@ def route_from_status(state: dict[str, Any]) -> str:
     if status == STATUS_APPROVED_PLAN:
         return "PROPOSE_CHANGES"
     if status == STATUS_PATCH_PROPOSED:
-        return "AWAIT_APPROVAL"
+        # FIX_LOOP leaves this status too: interrupted before the proposal was saved, redo it.
+        status_meta = state.get("status_meta") or {}
+        return "PROPOSE_CHANGES" if status_meta.get("last_node") == "FIX_LOOP" else "AWAIT_APPROVAL"
     if status == STATUS_APPROVED_PATCH:
         return "APPLY_CHANGES"
     if status == STATUS_TESTS_RUNNING:

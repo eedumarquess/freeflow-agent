@@ -85,6 +85,7 @@ def _normalize_run_payload(data: dict[str, Any]) -> dict[str, Any]:
         edits = {}
     edits.setdefault("patch_text", "")
     edits.setdefault("patch_note", "")
+    edits.setdefault("applied_diff", "")
     normalized["edits"] = edits
 
     approvals_state = normalized.get("approvals_state")

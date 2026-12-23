@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -20,7 +21,7 @@ _NO_NEWLINE_MARKER = "\\ No newline at end of file\n"
 _FORBIDDEN_PATH_CHARS = frozenset('<>:"|?*')
 
 
-def _is_secret(name: str) -> bool:
+def is_secret_name(name: str) -> bool:
     """Files that may hold credentials: never sent to the provider, never written."""
     lower = name.lower()
     if lower.endswith((".example", ".sample")):
@@ -71,7 +72,7 @@ def _target(raw: str, repo_root: Path, allowed_roots: list[str], cfg: dict[str, 
         raise PatchBuildError(f"Path not allowed: {raw!r} ({exc})") from exc
 
     # Both names: resolve() follows symlinks, so "src/.env" may point at an innocent name.
-    if _is_secret(parts[-1]) or _is_secret(abs_path.name):
+    if is_secret_name(parts[-1]) or is_secret_name(abs_path.name):
         raise PatchBuildError(f"Path may hold credentials: {raw!r}")
 
     # "outputs" is always writable for the system's own artifacts, never for generated code.
@@ -229,6 +230,40 @@ def _collect_files(
     return files
 
 
+def context_path(raw: str, repo_root: Path, allowed_roots: list[str], cfg: dict[str, Any]) -> str | None:
+    """Repository-relative path of an existing file that may be sent as context, else None."""
+    try:
+        repo = repo_root.resolve(strict=False)
+        _, abs_path = _target(raw, repo, allowed_roots, cfg)
+        return abs_path.relative_to(repo).as_posix() if abs_path.is_file() else None
+    except (PatchBuildError, OSError, ValueError):
+        return None
+
+
+def _add_context_files(
+    files: dict[str, str | None],
+    context_files: Sequence[str],
+    repo_root: Path,
+    allowed_roots: list[str],
+    cfg: dict[str, Any],
+) -> None:
+    """Add to ``files`` what may be sent and still fits the budget. Best effort: never an error."""
+    max_file_bytes, _, _ = limits_from_cfg(cfg)
+    max_chars = get_llm_config(cfg)["max_codegen_input_chars"]
+    total_chars = sum(len(content or "") for content in files.values())
+    for raw in context_files:
+        try:
+            rel, abs_path = _target(raw, repo_root, allowed_roots, cfg)
+            if rel in files or not abs_path.is_file():
+                continue  # a missing file must not be sent as null, which means "create it"
+            content = _to_lf(_read_source(abs_path, rel, max_file_bytes))
+        except (PatchBuildError, OSError, ValueError):
+            continue
+        if total_chars + len(content) <= max_chars:
+            files[rel] = content
+            total_chars += len(content)
+
+
 def _changed_paths(
     changes: list[FileChange],
     sent: dict[str, str | None],
@@ -254,16 +289,19 @@ def generate_patch(
     repo_root: str | Path,
     allowed_roots: list[str],
     cfg: dict[str, Any],
+    context_files: Sequence[str] = (),
+    failure: dict[str, Any] | None = None,
 ) -> GeneratedPatch:
     """Ask the LLM for code and return an applicable patch, retrying once with the error."""
     repo = Path(repo_root).resolve(strict=False)
     files = _collect_files(steps, repo, allowed_roots, cfg)
+    _add_context_files(files, context_files, repo, allowed_roots, cfg)
 
     feedback = ""
     for attempt in range(1, _MAX_ATTEMPTS + 1):
         try:
             output = generate_code_changes(
-                story, change_request_md, test_plan_md, steps, files, cfg, feedback=feedback
+                story, change_request_md, test_plan_md, steps, files, cfg, feedback=feedback, failure=failure
             )
             changed = _changed_paths(output.files, files, repo, allowed_roots, cfg)
             diff = build_unified_diff(output.files, repo, allowed_roots, cfg)
