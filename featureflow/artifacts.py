@@ -7,6 +7,10 @@ from pathlib import Path
 from .storage import read_run, validate_write_path
 
 
+PATCH_FILENAME = "patch.diff"
+DISCARDED_PATCH_FILENAME = "patch.discarded.diff"
+
+
 CHANGE_REQUEST_TEMPLATE = """# Change Request
 
 ## Objective
@@ -102,6 +106,21 @@ def create_run_artifacts(
         if path.exists() and not overwrite:
             continue
         _write_file(path, content, allowed_roots)
+
+
+def append_report_section(path: Path, title: str, body: str) -> None:
+    existing = path.read_text(encoding="utf-8") if path.exists() else ""
+    path.write_text(f"{existing}\n## {title}\n{body.rstrip()}\n", encoding="utf-8")
+
+
+def format_scope_warning(limits: dict) -> str:
+    lines = [
+        f"- Diff lines: `{limits['diff_lines']}` (limit `{limits['max_diff_lines']}`)",
+        f"- Files changed: `{limits['files_changed']}` (limit `{limits['max_files_changed']}`)",
+    ]
+    for violation in limits.get("violations", []):
+        lines.append(f"- Violation `{violation.get('rule', 'unknown')}`: {violation.get('message', '')}")
+    return "\n".join(lines)
 
 
 def _command_log_key(command_record: dict) -> str:

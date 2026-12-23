@@ -4,10 +4,13 @@ The mode decides how many workflow nodes call the LLM, which model they use and 
 much repository context goes into each prompt:
 
 - cheap: only PLAN calls the LLM (proposals come from the plan's "Likely Files"),
-  with a smaller context and ``llm.cheap_model`` when set.
+  apart from code generation (see below), with a smaller context and ``llm.cheap_model`` when set.
 - standard: PLAN + PROPOSE_CHANGES (the original MVP behavior).
 - premium: also DIAGNOSE (failure analysis) and REVIEW (diff review), with
   ``llm.premium_model`` when set.
+
+Code generation is not gated by mode: with ``llm.generate_patch``, PROPOSE_CHANGES
+asks for a patch in every mode (cheap included), using that mode's model.
 """
 
 from __future__ import annotations

@@ -23,6 +23,8 @@ DEFAULT_LLM_CONFIG = {
     "max_output_tokens": 8192,
     "max_codegen_input_chars": 60000,
     "ollama_num_ctx": 32768,
+    # Opt-in: PROPOSE_CHANGES asks the LLM for code and the PATCH gate applies it.
+    "generate_patch": False,
 }
 
 SUPPORTED_LLM_PROVIDERS = ("openai", "anthropic", "gemini", "ollama")
@@ -102,6 +104,8 @@ def get_llm_config(cfg: dict[str, Any]) -> dict[str, Any]:
     merged = dict(DEFAULT_LLM_CONFIG)
     merged.update(llm_cfg_raw)
     merged["enabled"] = bool(merged.get("enabled", False))
+    # Strictly the boolean: a quoted "false" must not turn code generation on.
+    merged["generate_patch"] = merged.get("generate_patch") is True
     merged["provider"] = (
         str(merged.get("provider", DEFAULT_LLM_CONFIG["provider"])).strip().lower()
         or DEFAULT_LLM_CONFIG["provider"]

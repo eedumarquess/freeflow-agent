@@ -52,6 +52,7 @@ class EditsState(BaseModel):
     selected_step_id: str | None = None
     applied_files: list[str] = Field(default_factory=list)
     patch_text: str = ""
+    patch_note: str = ""  # why there is no pending patch
     branch_name: str = ""
 
 

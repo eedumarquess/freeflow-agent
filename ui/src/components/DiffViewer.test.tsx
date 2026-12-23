@@ -44,4 +44,11 @@ describe("DiffViewer", () => {
     expect(contexts.length).toBeGreaterThanOrEqual(1);
     expect(contexts[0].textContent).toBe(" context line");
   });
+
+  it("shows bidi and control characters escaped, so the approval view cannot be spoofed", () => {
+    const { container } = render(<DiffViewer diffText={"+admin = \u202Efalse\u2066\u001b[2K\tx"} />);
+
+    const line = container.querySelector(".diff-line--add");
+    expect(line?.textContent).toBe("+admin = \\u{202e}false\\u{2066}\\u{1b}[2K\tx");
+  });
 });

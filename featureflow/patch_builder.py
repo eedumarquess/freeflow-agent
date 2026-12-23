@@ -272,4 +272,6 @@ def generate_patch(
             feedback = str(exc)
             error = exc
 
-    raise PatchBuildError(f"Code generation failed after {_MAX_ATTEMPTS} attempts: {feedback}") from error
+    failure = PatchBuildError(f"Code generation failed after {_MAX_ATTEMPTS} attempts: {feedback}")
+    failure.attempts = _MAX_ATTEMPTS
+    raise failure from error

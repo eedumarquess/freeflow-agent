@@ -93,6 +93,11 @@ def route_after_await(state: dict[str, Any]) -> str:
     return END
 
 
+def route_after_apply(state: dict[str, Any]) -> str:
+    # A patch that could not be applied must not reach the tests, nor the final gate.
+    return END if str(state.get("status", "")) == STATUS_FAILED else "RUN_TESTS"
+
+
 def route_after_tests(state: dict[str, Any]) -> str:
     status = str(state.get("status", ""))
     if status == STATUS_TESTS_PASSED:
@@ -145,7 +150,7 @@ class _FallbackCompiledGraph:
             elif step == "AWAIT_APPROVAL":
                 step = route_after_await(state)
             elif step == "APPLY_CHANGES":
-                step = "RUN_TESTS"
+                step = route_after_apply(state)
             elif step == "RUN_TESTS":
                 step = route_after_tests(state)
             elif step == "DIAGNOSE":
@@ -180,7 +185,7 @@ def build_graph(ctx: NodeContext) -> Any:
     builder.add_edge("LOAD_CONTEXT", "PLAN")
     builder.add_edge("PLAN", "AWAIT_APPROVAL")
     builder.add_edge("PROPOSE_CHANGES", "AWAIT_APPROVAL")
-    builder.add_edge("APPLY_CHANGES", "RUN_TESTS")
+    builder.add_conditional_edges("APPLY_CHANGES", route_after_apply)
     builder.add_conditional_edges("RUN_TESTS", route_after_tests)
     builder.add_edge("DIAGNOSE", "FIX_LOOP")
     builder.add_conditional_edges("FIX_LOOP", route_after_fix_loop)

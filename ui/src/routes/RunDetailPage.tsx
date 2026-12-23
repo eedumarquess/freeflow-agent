@@ -134,7 +134,7 @@ export function RunDetailPage(): JSX.Element {
         : rawPending === "final" && run.status === "FINALIZED"
           ? null
           : rawPending;
-  const diffText = run.context?.current_diff || run.edits?.patch_text || "";
+  const diffText = run.edits?.patch_text || run.context?.current_diff || "";
   const onCreatePr = async (): Promise<void> => {
     setPrLoading(true);
     setPrError("");

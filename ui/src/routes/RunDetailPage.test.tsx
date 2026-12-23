@@ -189,4 +189,29 @@ describe("RunDetailPage", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Abrir PR no GitHub" }));
     expect(await screen.findByText("GitHub integration is disabled")).toBeInTheDocument();
   });
+
+  it("shows the pending LLM patch in the diff viewer instead of the working tree diff", async () => {
+    mockFinalized({
+      status: "WAITING_APPROVAL_PATCH",
+      approvals_state: { pending_gate: "patch" },
+      context: { current_diff: "+line from the working tree" },
+      edits: { patch_text: "+line from the proposed patch" },
+    });
+
+    renderDetailRoute();
+
+    expect(await screen.findByText("+line from the proposed patch")).toBeInTheDocument();
+    expect(screen.queryByText("+line from the working tree")).not.toBeInTheDocument();
+  });
+
+  it("falls back to the working tree diff when there is no patch", async () => {
+    mockFinalized({
+      context: { current_diff: "+line from the working tree" },
+      edits: { patch_text: "" },
+    });
+
+    renderDetailRoute();
+
+    expect(await screen.findByText("+line from the working tree")).toBeInTheDocument();
+  });
 });

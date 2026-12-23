@@ -18,5 +18,5 @@ class PatchApplyError(Exception):
 
 
 class PatchBuildError(Exception):
-    pass
+    attempts: int = 0  # LLM calls made by generate_patch before giving up
 

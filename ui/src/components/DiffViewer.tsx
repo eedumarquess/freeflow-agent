@@ -18,6 +18,14 @@ function getDiffLineType(line: string): DiffLineType {
   return "context";
 }
 
+// Control and format characters (bidi overrides, zero-width, ANSI escape) can make a line
+// read differently from what will be applied, so they are shown as \u{...}.
+function escapeHidden(line: string): string {
+  return line
+    .replace(/\r$/, "")
+    .replace(/(?!\t)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (char) => `\\u{${char.codePointAt(0)!.toString(16)}}`);
+}
+
 export function DiffViewer({ diffText }: DiffViewerProps): JSX.Element {
   if (!diffText) {
     return (
@@ -38,7 +46,7 @@ export function DiffViewer({ diffText }: DiffViewerProps): JSX.Element {
           const key = `${i}-${type}-${line.slice(0, 20)}`;
           return (
             <div key={key} className={`diff-line diff-line--${type}`}>
-              {line || "\u00A0"}
+              {escapeHidden(line) || "\u00A0"}
             </div>
           );
         })}
