@@ -19,7 +19,7 @@ from featureflow.config import (
 from featureflow.contracts import validate_change_request
 from featureflow.fs_ops import apply_patch, configure_run_logging, inspect_patch_limits
 from featureflow.github_pr import get_github_config, publish_pull_request
-from featureflow.git_ops import ensure_agent_branch, get_changed_files, get_current_diff, get_status_porcelain
+from featureflow.git_ops import ensure_agent_branch, get_changed_files, get_current_diff, get_status_porcelain, list_repo_files
 from featureflow.llm.modes import cfg_for_mode, get_mode_profile, resolve_mode, uses_llm
 from featureflow.llm.service import generate_diagnosis, generate_plan, generate_proposed_steps, generate_review
 from featureflow.quality import run_quality_checks
@@ -150,11 +150,21 @@ def _sanitize_step_file(file_path: str, ctx: NodeContext) -> str | None:
     return absolute_target.relative_to(repo_root).as_posix()
 
 
+_SKIPPED_DIRS = frozenset(
+    {".git", ".cursor", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+)
+
+
 def _list_repo_files(root: Path, max_entries: int = 250) -> list[str]:
+    """Files to show the LLM: what git does not ignore, or a filtered walk outside git."""
+    try:
+        return list_repo_files(root)[:max_entries]
+    except (RuntimeError, OSError):
+        pass
     items: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in {".git", ".pytest_cache", "__pycache__", ".cursor"}]
-        for name in filenames:
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIPPED_DIRS)
+        for name in sorted(filenames):
             rel = (Path(dirpath) / name).relative_to(root).as_posix()
             items.append(rel)
             if len(items) >= max_entries:
@@ -259,7 +269,9 @@ def load_context_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     state.status_meta.stage = "context_loaded"
 
     key_files = {}
-    for name in ("pyproject.toml", "featureflow.yaml", "pytest.ini"):
+    # featureflow.yaml is left out on purpose: it may hold llm.api_key, and this context is
+    # sent to the LLM provider and stored in run.json.
+    for name in ("pyproject.toml", "pytest.ini"):
         content = _read_if_exists(ctx.repo_root / name)
         if content:
             key_files[name] = content[:12000]

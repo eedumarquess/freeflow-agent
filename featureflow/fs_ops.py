@@ -258,7 +258,8 @@ def apply_patch(root_dir: str | Path, unified_diff_text: str, *, enforce_limits:
                 size = target_abs.stat().st_size
                 if size > max_file_bytes:
                     raise FileTooLargeError(f"File too large to patch: {target_abs} ({size} bytes)")
-                original = target_abs.read_text(encoding="utf-8")
+                with target_abs.open(encoding="utf-8", newline="") as handle:
+                    original = handle.read()
 
             if kind == "delete":
                 if fp.hunks:
@@ -270,7 +271,7 @@ def apply_patch(root_dir: str | Path, unified_diff_text: str, *, enforce_limits:
                 if len(data) > max_file_bytes:
                     raise FileTooLargeError(f"Patched file exceeds max_file_bytes: {target_abs}")
                 target_abs.parent.mkdir(parents=True, exist_ok=True)
-                target_abs.write_text(new_content, encoding="utf-8")
+                target_abs.write_bytes(data)
                 bytes_written_total += len(data)
 
             changed.append(rel_path.as_posix())
