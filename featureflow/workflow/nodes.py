@@ -16,6 +16,7 @@ from featureflow.artifacts import (
 )
 from featureflow.config import (
     DEFAULT_TEST_COMMAND,
+    cli_command,
     get_allowed_command_prefixes,
     get_allowed_commands,
     get_allowed_write_roots,
@@ -397,10 +398,12 @@ def _failure_report(state: RunGraphState, max_chars: int) -> dict[str, Any]:
     }
 
 
-_ALREADY_APPLIED_NOTE = (
-    "The generated patch is already applied and no new one was generated. Fix with "
-    "`python -m cli.main apply`, or approve to run the tests again."
-)
+def _already_applied_note() -> str:
+    return (
+        "The generated patch is already applied and no new one was generated. Fix with "
+        f"`{cli_command()} apply`, or approve to run the tests again."
+    )
+
 
 # Proposal sources whose steps name real target files; fallback steps are only a guess.
 _SOURCES_WITH_TARGET_FILES = frozenset({"llm", "plan-likely-files", "test-failure-fix"})
@@ -520,7 +523,7 @@ def _refresh_pending_patch(state: RunGraphState, ctx: NodeContext, proposal_sour
         edits.applied_diff = append_applied_diff("", edits.patch_text)
     edits.patch_text = ""
     if proposal_source == "already-applied":
-        edits.patch_note = _ALREADY_APPLIED_NOTE if applied_still_pending else ""
+        edits.patch_note = _already_applied_note() if applied_still_pending else ""
         return []
     edits.patch_note = ""
     # The previous round, or a proposal interrupted before run.json was saved, may have left its file.
