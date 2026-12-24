@@ -25,7 +25,8 @@ VALID_TRANSITIONS: dict[RunStatus, set[RunStatus]] = {
     RunStatus.WAITING_APPROVAL_PLAN: {RunStatus.APPROVED_PLAN},
     RunStatus.APPROVED_PLAN: {RunStatus.PATCH_PROPOSED},
     RunStatus.PATCH_PROPOSED: {RunStatus.WAITING_APPROVAL_PATCH},
-    RunStatus.WAITING_APPROVAL_PATCH: {RunStatus.APPROVED_PATCH},
+    # Back to PATCH_PROPOSED: a manual `apply` replaces the pending proposal.
+    RunStatus.WAITING_APPROVAL_PATCH: {RunStatus.APPROVED_PATCH, RunStatus.PATCH_PROPOSED},
     RunStatus.APPROVED_PATCH: {RunStatus.TESTS_RUNNING},
     RunStatus.TESTS_RUNNING: {RunStatus.TESTS_PASSED, RunStatus.TESTS_FAILED},
     RunStatus.TESTS_FAILED: {RunStatus.PATCH_PROPOSED},

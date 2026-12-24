@@ -7,7 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from featureflow.artifacts import append_command_logs_to_run_report, create_run_artifacts
+from featureflow.artifacts import (
+    PATCH_FILENAME,
+    append_command_logs_to_run_report,
+    append_report_section,
+    create_run_artifacts,
+    format_scope_warning,
+)
 from featureflow.config import (
     DEFAULT_TEST_COMMAND,
     get_allowed_command_prefixes,
@@ -17,11 +23,13 @@ from featureflow.config import (
     get_tests_config,
 )
 from featureflow.contracts import validate_change_request
+from featureflow.errors import PatchBuildError
 from featureflow.fs_ops import apply_patch, configure_run_logging, inspect_patch_limits
 from featureflow.github_pr import get_github_config, publish_pull_request
-from featureflow.git_ops import ensure_agent_branch, get_changed_files, get_current_diff, get_status_porcelain
+from featureflow.git_ops import ensure_agent_branch, get_changed_files, get_current_diff, get_status_porcelain, list_repo_files
 from featureflow.llm.modes import cfg_for_mode, get_mode_profile, resolve_mode, uses_llm
 from featureflow.llm.service import generate_diagnosis, generate_plan, generate_proposed_steps, generate_review
+from featureflow.patch_builder import context_path, generate_patch
 from featureflow.quality import run_quality_checks
 from featureflow.shell import is_command_allowed, run_command
 from featureflow.storage import (
@@ -44,7 +52,13 @@ from featureflow.test_selection import SelectionResult, select_affected_tests
 from featureflow.telemetry import append_node_event, write_metrics_json
 from featureflow.time_utils import utc_now_iso
 
-from .state import ProposedStep, RunGraphState, build_graph_state, merge_state_into_run_data
+from .state import (
+    ProposedStep,
+    RunGraphState,
+    append_applied_diff,
+    build_graph_state,
+    merge_state_into_run_data,
+)
 
 
 @dataclass
@@ -57,22 +71,6 @@ class NodeContext:
 
 def _run_dir(state: RunGraphState) -> Path:
     return Path(state.artifacts.run_report_path).parent
-
-
-def _append_markdown(path: Path, title: str, body: str) -> None:
-    existing = path.read_text(encoding="utf-8") if path.exists() else ""
-    line = f"\n## {title}\n{body.rstrip()}\n"
-    path.write_text(existing + line, encoding="utf-8")
-
-
-def _format_scope_warning(limits: dict[str, Any]) -> str:
-    lines = [
-        f"- Diff lines: `{limits['diff_lines']}` (limit `{limits['max_diff_lines']}`)",
-        f"- Files changed: `{limits['files_changed']}` (limit `{limits['max_files_changed']}`)",
-    ]
-    for violation in limits.get("violations", []):
-        lines.append(f"- Violation `{violation.get('rule', 'unknown')}`: {violation.get('message', '')}")
-    return "\n".join(lines)
 
 
 def _is_relative_to(path: Path, root: Path) -> bool:
@@ -150,11 +148,21 @@ def _sanitize_step_file(file_path: str, ctx: NodeContext) -> str | None:
     return absolute_target.relative_to(repo_root).as_posix()
 
 
+_SKIPPED_DIRS = frozenset(
+    {".git", ".cursor", ".venv", "venv", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+)
+
+
 def _list_repo_files(root: Path, max_entries: int = 250) -> list[str]:
+    """Files to show the LLM: what git does not ignore, or a filtered walk outside git."""
+    try:
+        return list_repo_files(root)[:max_entries]
+    except (RuntimeError, OSError):
+        pass
     items: list[str] = []
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in {".git", ".pytest_cache", "__pycache__", ".cursor"}]
-        for name in filenames:
+        dirnames[:] = sorted(d for d in dirnames if d not in _SKIPPED_DIRS)
+        for name in sorted(filenames):
             rel = (Path(dirpath) / name).relative_to(root).as_posix()
             items.append(rel)
             if len(items) >= max_entries:
@@ -259,7 +267,9 @@ def load_context_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     state.status_meta.stage = "context_loaded"
 
     key_files = {}
-    for name in ("pyproject.toml", "featureflow.yaml", "pytest.ini"):
+    # featureflow.yaml is left out on purpose: it may hold llm.api_key, and this context is
+    # sent to the LLM provider and stored in run.json.
+    for name in ("pyproject.toml", "pytest.ini"):
         content = _read_if_exists(ctx.repo_root / name)
         if content:
             key_files[name] = content[:12000]
@@ -278,7 +288,7 @@ def load_context_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     }
     state.context.current_diff = current_diff
     state.status = STATUS_PLANNED
-    _append_markdown(Path(state.artifacts.run_report_path), "Node LOAD_CONTEXT", "Context and repository metadata loaded.")
+    append_report_section(Path(state.artifacts.run_report_path), "Node LOAD_CONTEXT", "Context and repository metadata loaded.")
     _persist_state(state, ctx)
     return state.model_dump()
 
@@ -328,7 +338,7 @@ def plan_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
             "pytest executed via allowlist",
         ]
     state.status_meta.message = "Plan artifacts are ready."
-    _append_markdown(
+    append_report_section(
         Path(state.artifacts.run_report_path),
         "Node PLAN",
         "\n".join(
@@ -344,92 +354,206 @@ def plan_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     return state.model_dump()
 
 
+# A whole run of characters that can be part of a path; matching it whole keeps the scan linear.
+_PATH_TOKEN = re.compile(r"[^\s\"'`:;,=()\[\]{}<>|*?]+")
+# Test output is untrusted and unbounded: cap what gets looked up on disk.
+_MAX_PATH_CHARS = 1024
+_MAX_NAMED_FILES = 500
+_MAX_FAILURE_LINE_CHARS = 1000
+
+
+def _without_ignored(paths: list[str], repo_root: Path) -> list[str]:
+    """Drop what git ignores; outside git, what sits in a dependency or cache folder."""
+    try:
+        # The full listing: _list_repo_files caps it for the prompt.
+        visible = {os.path.normcase(path) for path in list_repo_files(repo_root)}
+    except (RuntimeError, OSError):
+        skipped = _SKIPPED_DIRS | {"site-packages"}
+        return [path for path in paths if skipped.isdisjoint(path.split("/")[:-1])]
+    return [path for path in paths if os.path.normcase(path) in visible]
+
+
+def _fix_context_files(state: RunGraphState, ctx: NodeContext) -> list[str]:
+    """Python files named by the failures, the test output or 'Likely Files', minus the applied ones."""
+    output = "\n".join([*state.tests.failures, state.tests.last_stdout, state.tests.last_stderr])
+    tokens = (match.group().rstrip(".") for match in _PATH_TOKEN.finditer(output))
+    named = dict.fromkeys(t for t in tokens if t.endswith(".py") and len(t) <= _MAX_PATH_CHARS)
+    found: dict[str, str] = {}
+    for raw in [*list(named)[:_MAX_NAMED_FILES], *_likely_files_from_change_request(state.plan.change_request_md)]:
+        rel = context_path(raw, ctx.repo_root, ctx.allowed_roots, ctx.cfg)
+        if rel and rel.endswith(".py"):
+            found.setdefault(os.path.normcase(rel), rel)
+    applied = {os.path.normcase(path) for path in state.edits.applied_files}
+    return _without_ignored([rel for key, rel in found.items() if key not in applied], ctx.repo_root)
+
+
+def _failure_report(state: RunGraphState, max_chars: int) -> dict[str, Any]:
+    # Keep the tail of the output: pytest prints the failure summary last.
+    output = f"{state.tests.last_stdout}\n{state.tests.last_stderr}"
+    return {
+        "failures": [line[:_MAX_FAILURE_LINE_CHARS] for line in state.tests.failures[:50]],
+        "test_output": output[-max_chars:],
+        "diagnosis": state.tests.diagnosis,
+    }
+
+
+_ALREADY_APPLIED_NOTE = (
+    "The generated patch is already applied and no new one was generated. Fix with "
+    "`python -m cli.main apply`, or approve to run the tests again."
+)
+
+# Proposal sources whose steps name real target files; fallback steps are only a guess.
+_SOURCES_WITH_TARGET_FILES = frozenset({"llm", "plan-likely-files", "test-failure-fix"})
+
+
+def _applied_file_steps(state: RunGraphState, intent: str, reason: str) -> list[ProposedStep]:
+    return [
+        ProposedStep(id=f"applied-{idx}", file=file_path, intent=intent, reason=reason)
+        for idx, file_path in enumerate(state.edits.applied_files, start=1)
+    ]
+
+
+def _new_proposed_steps(state: RunGraphState, ctx: NodeContext) -> tuple[list[ProposedStep], str, str]:
+    """Steps for a run with nothing applied yet. Returns (steps, source, detail for the run-report)."""
+    mode = _mode(state, ctx)
+    _ensure_usage_mode(state, ctx)
+    mode_cfg = cfg_for_mode(ctx.cfg, mode)
+    llm_cfg = get_llm_config(mode_cfg)
+
+    if not uses_llm(ctx.cfg, mode, "PROPOSE_CHANGES"):
+        reason = "LLM disabled" if not llm_cfg["enabled"] else f"mode `{mode}` skips LLM proposals"
+        plan_steps = _steps_from_plan(state, ctx)
+        if plan_steps:
+            note = f"{reason}; steps taken from 'Likely Files' in change-request.md."
+            return plan_steps, "plan-likely-files", note
+        return _deterministic_proposed_steps(state), "fallback-deterministic", f"{reason}; deterministic fallback used."
+
+    try:
+        generated = generate_proposed_steps(
+            story=state.inputs.story,
+            change_request_md=state.plan.change_request_md,
+            test_plan_md=state.plan.test_plan_md,
+            context_dict=_build_llm_context(state),
+            cfg=mode_cfg,
+        )
+        _record_llm_call(state, ctx, "PROPOSE_CHANGES", ok=True)
+        valid_steps: list[ProposedStep] = []
+        for idx, step in enumerate(generated.steps, start=1):
+            sanitized_file = _sanitize_step_file(step.file, ctx)
+            if not sanitized_file:
+                continue
+            step_id = step.id.strip() or f"step-{idx}"
+            valid_steps.append(
+                ProposedStep(id=step_id, file=sanitized_file, intent=step.intent, reason=step.reason)
+            )
+    except Exception as exc:
+        _record_llm_call(state, ctx, "PROPOSE_CHANGES", ok=False, error=_short_error(exc))
+        note = f"LLM proposal failed; deterministic fallback used. {_short_error(exc)}"
+        return _deterministic_proposed_steps(state), "fallback-deterministic", note
+
+    if not valid_steps:
+        note = "LLM returned no valid steps; deterministic fallback used."
+        return _deterministic_proposed_steps(state), "fallback-deterministic", note
+    note = (
+        f"LLM generated {len(valid_steps)} valid step(s) "
+        f"(provider: {llm_cfg.get('provider', 'openai')}, model: {llm_cfg.get('model', '')})."
+    )
+    return valid_steps, "llm", note
+
+
+def _generates_patches(state: RunGraphState, ctx: NodeContext) -> bool:
+    llm_cfg = get_llm_config(cfg_for_mode(ctx.cfg, _mode(state, ctx)))
+    return bool(llm_cfg["enabled"] and llm_cfg["generate_patch"])
+
+
+def _generate_proposal_patch(state: RunGraphState, ctx: NodeContext, proposal_source: str) -> list[str]:
+    """Fill edits.patch_text, or edits.patch_note when there is no patch. Returns run-report lines."""
+    if not _generates_patches(state, ctx):
+        return []
+    if proposal_source not in _SOURCES_WITH_TARGET_FILES:
+        state.edits.patch_note = "No patch was generated: no target files were identified."
+        return [f"- {state.edits.patch_note}"]
+    mode_cfg = cfg_for_mode(ctx.cfg, _mode(state, ctx))
+    fix_inputs: dict[str, Any] = {}
+    if state.tests.failures:
+        fix_inputs["failure"] = _failure_report(state, get_llm_config(mode_cfg)["max_diff_chars"])
+    if proposal_source == "test-failure-fix":
+        context_files = _fix_context_files(state, ctx)
+        if context_files:
+            fix_inputs["context_files"] = context_files
+    try:
+        patch = generate_patch(
+            story=state.inputs.story,
+            change_request_md=state.plan.change_request_md,
+            test_plan_md=state.plan.test_plan_md,
+            steps=[step.model_dump() for step in state.edits.proposed_steps],
+            repo_root=ctx.repo_root,
+            allowed_roots=ctx.allowed_roots,
+            cfg=mode_cfg,
+            **fix_inputs,
+        )
+    except Exception as exc:
+        error = _short_error(exc)
+        for _ in range(exc.attempts if isinstance(exc, PatchBuildError) else 1):
+            _record_llm_call(state, ctx, "GENERATE_PATCH", ok=False, error=error)
+        state.edits.patch_note = f"No patch was generated: {error}"
+        return [f"- {state.edits.patch_note}"]
+
+    for attempt in range(1, patch.attempts + 1):
+        _record_llm_call(state, ctx, "GENERATE_PATCH", ok=attempt == patch.attempts)
+    # Bytes: text mode would translate newlines on Windows.
+    (_run_dir(state) / PATCH_FILENAME).write_bytes(patch.patch_text.encode("utf-8"))
+    state.edits.patch_text = patch.patch_text
+    return [
+        f"- Patch generated (attempts: {patch.attempts}), saved to `{PATCH_FILENAME}`. Files:",
+        *[f"  - `{path}`" for path in patch.files],
+    ]
+
+
+def _refresh_pending_patch(state: RunGraphState, ctx: NodeContext, proposal_source: str) -> list[str]:
+    """Leave in edits.patch_text only what approving the next PATCH gate may apply."""
+    edits = state.edits
+    # Runs saved before applied_diff existed kept the applied patch in patch_text: it must not
+    # stay pending, or approving the gate would apply it again.
+    applied_still_pending = bool(edits.applied_files and edits.patch_text and not edits.applied_diff)
+    if applied_still_pending:
+        edits.applied_diff = append_applied_diff("", edits.patch_text)
+    edits.patch_text = ""
+    if proposal_source == "already-applied":
+        edits.patch_note = _ALREADY_APPLIED_NOTE if applied_still_pending else ""
+        return []
+    edits.patch_note = ""
+    # The previous round, or a proposal interrupted before run.json was saved, may have left its file.
+    (_run_dir(state) / PATCH_FILENAME).unlink(missing_ok=True)
+    return _generate_proposal_patch(state, ctx, proposal_source)
+
+
 def propose_changes_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     state = _load_state(data, ctx)
     state.status_meta.last_node = "PROPOSE_CHANGES"
     state.status_meta.stage = "changes_proposed"
 
-    proposed: list[ProposedStep] = []
-    proposal_source = "fallback-deterministic"
-    proposal_note = "Deterministic fallback used."
-    if state.edits.applied_files:
-        for idx, file_path in enumerate(state.edits.applied_files, start=1):
-            proposed.append(
-                ProposedStep(
-                    id=f"manual-{idx}",
-                    file=file_path,
-                    intent="review-manual-patch",
-                    reason="Patch was already applied manually via python -m cli.main apply.",
-                )
-            )
-        proposal_source = "manual"
-        proposal_note = "Manual patch already applied; reviewing changed files."
+    if not state.edits.applied_files:
+        proposed, proposal_source, proposal_note = _new_proposed_steps(state, ctx)
+    elif state.tests.failures and _generates_patches(state, ctx):
+        proposed = _applied_file_steps(
+            state, "fix-test-failure", "Tests or quality checks failed after this file was changed."
+        )
+        proposal_source = "test-failure-fix"
+        proposal_note = "Tests or quality checks failed; asking the LLM to fix the applied changes."
     else:
-        mode = _mode(state, ctx)
-        _ensure_usage_mode(state, ctx)
-        mode_cfg = cfg_for_mode(ctx.cfg, mode)
-        llm_cfg = get_llm_config(mode_cfg)
-        if uses_llm(ctx.cfg, mode, "PROPOSE_CHANGES"):
-            try:
-                generated = generate_proposed_steps(
-                    story=state.inputs.story,
-                    change_request_md=state.plan.change_request_md,
-                    test_plan_md=state.plan.test_plan_md,
-                    context_dict=_build_llm_context(state),
-                    cfg=mode_cfg,
-                )
-                _record_llm_call(state, ctx, "PROPOSE_CHANGES", ok=True)
-                valid_steps: list[ProposedStep] = []
-                for idx, step in enumerate(generated.steps, start=1):
-                    sanitized_file = _sanitize_step_file(step.file, ctx)
-                    if not sanitized_file:
-                        continue
-                    step_id = step.id.strip() or f"step-{idx}"
-                    valid_steps.append(
-                        ProposedStep(
-                            id=step_id,
-                            file=sanitized_file,
-                            intent=step.intent,
-                            reason=step.reason,
-                        )
-                    )
-                if valid_steps:
-                    proposed = valid_steps
-                    proposal_source = "llm"
-                    proposal_note = (
-                        f"LLM generated {len(valid_steps)} valid step(s) "
-                        f"(provider: {llm_cfg.get('provider', 'openai')}, model: {llm_cfg.get('model', '')})."
-                    )
-                else:
-                    proposed = _deterministic_proposed_steps(state)
-                    proposal_source = "fallback-deterministic"
-                    proposal_note = "LLM returned no valid steps; deterministic fallback used."
-            except Exception as exc:
-                _record_llm_call(state, ctx, "PROPOSE_CHANGES", ok=False, error=_short_error(exc))
-                proposed = _deterministic_proposed_steps(state)
-                proposal_source = "fallback-deterministic"
-                proposal_note = f"LLM proposal failed; deterministic fallback used. {_short_error(exc)}"
-        else:
-            reason = "LLM disabled" if not llm_cfg["enabled"] else f"mode `{mode}` skips LLM proposals"
-            plan_steps = _steps_from_plan(state, ctx)
-            if plan_steps:
-                proposed = plan_steps
-                proposal_source = "plan-likely-files"
-                proposal_note = f"{reason}; steps taken from 'Likely Files' in change-request.md."
-            else:
-                proposed = _deterministic_proposed_steps(state)
-                proposal_source = "fallback-deterministic"
-                proposal_note = f"{reason}; deterministic fallback used."
-
-    if not proposed:
-        proposed = _deterministic_proposed_steps(state)
-        proposal_source = "fallback-deterministic"
-        proposal_note = "No proposal produced; deterministic fallback used."
+        proposed = _applied_file_steps(
+            state, "review-applied-changes", "File already changed in this run; no new change is proposed."
+        )
+        proposal_source = "already-applied"
+        proposal_note = "Changes already applied; reviewing changed files."
 
     state.edits.proposed_steps = proposed
     state.edits.selected_step_id = proposed[0].id
+    patch_lines = _refresh_pending_patch(state, ctx, proposal_source)
+
     state.status = STATUS_PATCH_PROPOSED
-    _append_markdown(
+    append_report_section(
         Path(state.artifacts.run_report_path),
         "Node PROPOSE_CHANGES",
         "\n".join(
@@ -437,6 +561,7 @@ def propose_changes_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, An
                 f"- Source: `{proposal_source}`",
                 f"- Detail: {proposal_note}",
                 *[f"- `{step.file}`: {step.intent}" for step in proposed],
+                *patch_lines,
             ]
         ),
     )
@@ -457,7 +582,14 @@ def await_approval_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any
     elif state.status == STATUS_PATCH_PROPOSED:
         state.approvals.pending_gate = "patch"
         state.status = STATUS_WAITING_APPROVAL_PATCH
-        state.status_meta.message = "Waiting for PATCH approval."
+        message = "Waiting for PATCH approval."
+        if state.edits.patch_text:
+            if state.loop_iters > 0:
+                message += f" This is fix attempt {state.loop_iters} of {state.limits.max_iters}."
+            message += f" Review the proposed patch in {PATCH_FILENAME}."
+        if state.edits.patch_note:
+            message += f" {state.edits.patch_note}"
+        state.status_meta.message = message
     elif state.status in {STATUS_TESTS_PASSED}:
         state.approvals.pending_gate = "final"
         state.status = STATUS_WAITING_APPROVAL_FINAL
@@ -473,6 +605,18 @@ def await_approval_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any
     return state.model_dump()
 
 
+def _fail_apply(state: RunGraphState, ctx: NodeContext, message: str) -> dict[str, Any]:
+    state.status = STATUS_FAILED
+    state.status_meta.ok = False
+    state.status_meta.message = message
+    run_data = read_run(state.run_id, ctx.outputs_dir)
+    run_data["failure_reason"] = message
+    write_run(state.run_id, ctx.outputs_dir, run_data, ctx.allowed_roots)
+    append_report_section(Path(state.artifacts.run_report_path), "Node APPLY_CHANGES", f"- {message}")
+    _persist_state(state, ctx)
+    return state.model_dump()
+
+
 def apply_changes_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     state = _load_state(data, ctx)
     state.status_meta.last_node = "APPLY_CHANGES"
@@ -482,11 +626,10 @@ def apply_changes_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]
         branch_name = ensure_agent_branch(state.run_id, ctx.repo_root)
         state.edits.branch_name = branch_name
     except RuntimeError as exc:
-        state.status = STATUS_FAILED
-        state.status_meta.ok = False
-        state.status_meta.message = f"Failed to ensure agent branch: {exc}"
-        _persist_state(state, ctx)
-        return state.model_dump()
+        # Without a patch to apply there is nothing to protect: the tests still run.
+        if state.edits.patch_text.strip():
+            return _fail_apply(state, ctx, f"Failed to ensure agent branch: {exc}")
+        state.status_meta.message = f"No agent branch: {exc}"
 
     if state.edits.patch_text.strip():
         limits = inspect_patch_limits(state.edits.patch_text, cfg=ctx.cfg)
@@ -498,24 +641,23 @@ def apply_changes_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]
                 "details": limits,
             }
             append_scope_warning(state.run_id, ctx.outputs_dir, warning, ctx.allowed_roots)
-            _append_markdown(
+            append_report_section(
                 Path(state.artifacts.run_report_path),
                 "Scope Warning (APPLY_CHANGES)",
-                _format_scope_warning(limits),
+                format_scope_warning(limits),
             )
         configure_run_logging(state.run_id, ctx.outputs_dir, allowed_write_roots=ctx.allowed_roots)
         try:
             changed = apply_patch(ctx.repo_root, state.edits.patch_text, enforce_limits=False)
-            state.edits.applied_files = changed
+            state.edits.applied_files = list(dict.fromkeys([*state.edits.applied_files, *changed]))
         except Exception as exc:
-            state.status = STATUS_FAILED
-            state.status_meta.ok = False
-            state.status_meta.message = f"Patch application failed: {exc}"
-            _persist_state(state, ctx)
-            return state.model_dump()
+            return _fail_apply(state, ctx, f"Patch application failed: {exc}")
+        state.edits.applied_diff = append_applied_diff(state.edits.applied_diff, state.edits.patch_text)
 
+    state.edits.patch_text = ""
+    state.edits.patch_note = ""
     state.status = STATUS_TESTS_RUNNING
-    _append_markdown(
+    append_report_section(
         Path(state.artifacts.run_report_path),
         "Node APPLY_CHANGES",
         f"Branch: `{state.edits.branch_name}`\nApplied files: {', '.join(state.edits.applied_files) or '(none)'}",
@@ -634,7 +776,7 @@ def run_tests_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
     selection_line = f"Test selection: `{selection.mode}` — {selection.reason}"
     if selection.tests:
         selection_line += "\n" + "\n".join(f"- `{path}`" for path in selection.tests)
-    _append_markdown(
+    append_report_section(
         Path(state.artifacts.run_report_path),
         "Node RUN_TESTS",
         f"{selection_line}\nExit code: {exit_code}\nStdout:\n{state.tests.last_stdout}\nStderr:\n{state.tests.last_stderr}",
@@ -687,7 +829,7 @@ def diagnose_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
         except Exception as exc:
             _record_llm_call(state, ctx, "DIAGNOSE", ok=False, error=_short_error(exc))
             lines.append(f"- LLM diagnosis unavailable: {_short_error(exc)}")
-    _append_markdown(Path(state.artifacts.run_report_path), "Node DIAGNOSE", "\n".join(lines))
+    append_report_section(Path(state.artifacts.run_report_path), "Node DIAGNOSE", "\n".join(lines))
     _persist_state(state, ctx)
     return state.model_dump()
 
@@ -727,7 +869,7 @@ def quality_checks_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any
     )
     state.quality = {**report.to_dict(), "failure_lines": report.failure_lines()}
     if report.results:
-        _append_markdown(Path(state.artifacts.run_report_path), "Node QUALITY_CHECKS", report.to_markdown())
+        append_report_section(Path(state.artifacts.run_report_path), "Node QUALITY_CHECKS", report.to_markdown())
 
     if report.blocking_failed:
         state.status = STATUS_TESTS_FAILED
@@ -772,7 +914,7 @@ def regression_risk_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, An
         [f"python -m pytest -q {' '.join(selected)}", "python -m pytest -q"] if selected else ["python -m pytest -q"]
     )
 
-    _append_markdown(
+    append_report_section(
         Path(state.artifacts.risk_report_path),
         "Regression Risk",
         "\n".join(
@@ -806,15 +948,18 @@ def review_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
 
     mode = _mode(state, ctx)
     if uses_llm(ctx.cfg, mode, "REVIEW"):
-        try:
-            diff = get_current_diff(ctx.repo_root)
-        except RuntimeError:
-            diff = ""
+        # The applied patches come first: git diff leaves out the files they created.
+        diff = state.edits.applied_diff
+        if not diff:
+            try:
+                diff = get_current_diff(ctx.repo_root)
+            except RuntimeError:
+                diff = ""
         try:
             review = generate_review(
                 story=state.inputs.story,
                 change_request_md=state.plan.change_request_md,
-                diff=diff or state.edits.patch_text,
+                diff=diff,
                 test_summary=state.tests.last_stdout[-2000:],
                 cfg=cfg_for_mode(ctx.cfg, mode),
             )
@@ -825,7 +970,7 @@ def review_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
         except Exception as exc:
             _record_llm_call(state, ctx, "REVIEW", ok=False, error=_short_error(exc))
             body = [f"- LLM review unavailable: {_short_error(exc)}"]
-        _append_markdown(Path(state.artifacts.run_report_path), "Node REVIEW (LLM)", "\n".join(body))
+        append_report_section(Path(state.artifacts.run_report_path), "Node REVIEW (LLM)", "\n".join(body))
     _persist_state(state, ctx)
     return state.model_dump()
 
@@ -843,7 +988,7 @@ def finalize_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
         f"- Applied files: {', '.join(state.edits.applied_files) or '(none)'}",
         f"- Risk level: `{state.risk.regression_level}`",
     ]
-    _append_markdown(Path(state.artifacts.run_report_path), "Final Summary", "\n".join(report_lines))
+    append_report_section(Path(state.artifacts.run_report_path), "Final Summary", "\n".join(report_lines))
 
     pr_comment = Path(state.artifacts.pr_comment_path)
     pr_comment.write_text(
@@ -879,7 +1024,7 @@ def finalize_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]:
             run_data = read_run(state.run_id, ctx.outputs_dir)
             run_data["pr_error"] = error
             write_run(state.run_id, ctx.outputs_dir, run_data, ctx.allowed_roots)
-            _append_markdown(Path(state.artifacts.run_report_path), "Pull Request (auto_pr)", f"- Failed: {error}")
+            append_report_section(Path(state.artifacts.run_report_path), "Pull Request (auto_pr)", f"- Failed: {error}")
             state.status_meta.message = "Run finalized; automatic PR failed (see run-report.md)."
         _persist_state(state, ctx)
     return state.model_dump()

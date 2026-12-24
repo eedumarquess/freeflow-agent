@@ -31,8 +31,56 @@ def _strip_ab_prefix(p: str) -> str:
     return p
 
 
+_NO_NEWLINE = r"\ No newline at end of file"
+
+
+def _read_hunk_body(lines: list[str], i: int, old_count: int, new_count: int) -> tuple[list[str], int]:
+    """Consume a hunk body using the header counts.
+
+    Counting (instead of looking for the next "--- ") keeps removed lines such as
+    "-- comment" inside the hunk rather than reading them as a new file header.
+    """
+    body: list[str] = []
+    old_seen = new_seen = 0
+    while i < len(lines) and (old_seen < old_count or new_seen < new_count):
+        line = lines[i]
+        if line.startswith(("@@ ", "diff --git ")):
+            break
+        if line.startswith((" ", "-")):
+            old_seen += 1
+        if line.startswith((" ", "+")):
+            new_seen += 1
+        body.append(line)
+        i += 1
+    if i < len(lines) and lines[i] == _NO_NEWLINE:
+        body.append(lines[i])
+        i += 1
+    if i < len(lines) and lines[i].startswith((" ", "+", "-")):
+        next_is_header = lines[i].startswith("--- ") and i + 1 < len(lines) and lines[i + 1].startswith("+++ ")
+        if not next_is_header:
+            raise PatchApplyError("Hunk line counts do not match header")
+    return body, i
+
+
+def split_lines(text: str) -> list[str]:
+    """Lines of ``text`` without terminators; only "\\n" (or "\\r\\n") ends a line.
+
+    str.splitlines() also breaks on form feed, U+2028 and others, which are file content.
+    """
+    *terminated, last = text.split("\n")
+    lines = [line.removesuffix("\r") for line in terminated]
+    if last:
+        lines.append(last)
+    return lines
+
+
+def line_ending(text: str) -> str:
+    """Line ending style of ``text``: CRLF if it has any, else LF."""
+    return "\r\n" if "\r\n" in text else "\n"
+
+
 def parse_unified_diff(text: str) -> list[FilePatch]:
-    lines = text.splitlines()
+    lines = split_lines(text)
     for line in lines:
         if line.startswith("GIT binary patch") or line.startswith("Binary files "):
             raise PatchApplyError("Binary patches are not supported")
@@ -72,13 +120,7 @@ def parse_unified_diff(text: str) -> list[FilePatch]:
                 old_count = int(m.group(2) or "1")
                 new_start = int(m.group(3))
                 new_count = int(m.group(4) or "1")
-                i += 1
-                hunk_lines: list[str] = []
-                while i < len(lines) and not lines[i].startswith("@@ "):
-                    if lines[i].startswith("diff --git ") or lines[i].startswith("--- "):
-                        break
-                    hunk_lines.append(lines[i])
-                    i += 1
+                hunk_lines, i = _read_hunk_body(lines, i + 1, old_count, new_count)
                 hunks.append(
                     Hunk(
                         old_start=old_start,
@@ -116,9 +158,24 @@ def relpath_and_kind(fp: FilePatch) -> tuple[str, str]:
     return _strip_ab_prefix(fp.old_path), "delete"
 
 
+def _trailing_newline(original: str, hunks: list[Hunk]) -> bool:
+    """Whether the patched content ends with a newline, honouring "No newline" markers."""
+    old_side_marked = False
+    for hunk in hunks:
+        for previous, line in zip(hunk.lines, hunk.lines[1:]):
+            if line != _NO_NEWLINE:
+                continue
+            if previous.startswith("-"):
+                old_side_marked = True
+            else:
+                return False
+    return old_side_marked or not original or original.endswith("\n")
+
+
 def apply_hunks(original: str, hunks: list[Hunk]) -> str:
-    had_trailing_newline = original.endswith("\n")
-    lines = original.splitlines()
+    """Apply hunks to ``original``, keeping its line ending style (LF or CRLF)."""
+    eol = line_ending(original)
+    lines = split_lines(original)
     delta = 0
 
     for hunk in hunks:
@@ -127,12 +184,14 @@ def apply_hunks(original: str, hunks: list[Hunk]) -> str:
         if expected_old != hunk.old_count or expected_new != hunk.new_count:
             raise PatchApplyError("Hunk line counts do not match header")
 
-        idx = (hunk.old_start - 1) + delta
+        # With no old lines, old_start is the line *after which* to insert (0 = top of file).
+        first = hunk.old_start if hunk.old_count == 0 else hunk.old_start - 1
+        idx = first + delta
         if idx < 0 or idx > len(lines):
             raise PatchApplyError("Hunk start is out of range")
 
         for hl in hunk.lines:
-            if hl == r"\ No newline at end of file":
+            if hl == _NO_NEWLINE:
                 continue
             if not hl:
                 raise PatchApplyError("Malformed hunk line")
@@ -153,8 +212,8 @@ def apply_hunks(original: str, hunks: list[Hunk]) -> str:
             else:
                 raise PatchApplyError(f"Unknown hunk tag: {tag!r}")
 
-    new_content = "\n".join(lines)
-    if lines and had_trailing_newline:
-        new_content += "\n"
+    new_content = eol.join(lines)
+    if lines and _trailing_newline(original, hunks):
+        new_content += eol
     return new_content
 

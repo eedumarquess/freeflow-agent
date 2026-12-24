@@ -134,7 +134,12 @@ export function RunDetailPage(): JSX.Element {
         : rawPending === "final" && run.status === "FINALIZED"
           ? null
           : rawPending;
-  const diffText = run.context?.current_diff || run.edits?.patch_text || "";
+  const diffText = run.edits?.patch_text || run.edits?.applied_diff || run.context?.current_diff || "";
+  // At the patch gate only patch_text gets applied; anything else shown is context.
+  const diffTitle =
+    pendingGate === "patch" && !run.edits?.patch_text && diffText
+      ? "Diff — no pending patch (approving applies nothing)"
+      : undefined;
   const onCreatePr = async (): Promise<void> => {
     setPrLoading(true);
     setPrError("");
@@ -320,7 +325,7 @@ export function RunDetailPage(): JSX.Element {
       </div>
 
       <ArtifactsPanel runId={run.run_id} />
-      <DiffViewer diffText={diffText} />
+      <DiffViewer diffText={diffText} title={diffTitle} />
       {graph && <GraphView nodes={graph.nodes} />}
     </main>
   );

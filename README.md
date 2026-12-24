@@ -25,7 +25,7 @@ Freeflow automates the feature implementation process by:
 - Loading repository context (file tree, key files, git diff)
 - Generating change requests and test plans
 - Proposing implementation steps with reasoning
-- Applying changes via unified diff patches
+- Writing the code with the LLM (opt-in), or applying your unified diff
 - Running pytest to validate changes
 - Diagnosing test failures and retrying (up to configured iterations)
 - Analyzing regression risk
@@ -149,6 +149,68 @@ Only after the FINAL gate (status `FINALIZED`): commits exactly the run's applie
 `pr-comment.md` as the body (draft by default). Triggered by `python -m cli.main pr`,
 `POST /runs/{run_id}/pr`, the button on the run page, or automatically at FINALIZE with
 `auto_pr: true` (a failure there is logged in `run-report.md` and does not fail the run).
+
+## LLM code generation (`llm.generate_patch`)
+
+Off by default. With it off, the LLM writes the plan and the list of steps, and the code comes in
+through `python -m cli.main apply <run_id> <patch_file>`. To have the LLM write the code:
+
+```yaml
+llm:
+  enabled: true
+  generate_patch: true    # only the boolean true turns it on
+  provider: "ollama"      # or openai | anthropic | gemini
+  model: "qwen2.5:7b"
+```
+
+1. After the PLAN gate, the model returns text replacements and new files. Freeflow builds the
+   unified diff itself and simulates it before showing it.
+2. The PATCH gate shows the diff (`next` prints it, the UI shows it, `patch.diff` keeps it).
+   Nothing is written until you approve. `apply` at this gate replaces the proposal with your patch.
+3. If tests or a blocking quality check fail, the model proposes a fix, with a new PATCH gate, up
+   to `runs.max_iters` attempts. Then the run ends as `FAILED`.
+
+In every mode (`cheap` included) the code is generated with that mode's model.
+
+**Rejected before the gate** (the model gets the error and one retry): paths outside
+`security.allowed_write_roots` or under `outputs/`, credential files (`.env`, `featureflow.yaml`,
+`*.pem`, `*.key`), text to replace that is missing or ambiguous, edits that change nothing, Python
+that does not compile, a stray backspace character, and patches above the `security.fs_ops` limits.
+If the retry fails too, the gate opens with the reason and no patch; approving it applies nothing
+and runs the tests.
+
+**Review the diff.** These checks do not know whether the code does what the story asks. A patch can
+compile, pass the existing tests and still be wrong, or "fix" a failure by weakening a test.
+
+**What is sent to the provider:** the story, the plan, the content of the files to change and, in a
+fix attempt, the test output and the `.py` files it names (never git-ignored or credential files).
+A test that prints a secret sends it too. With `ollama` on `localhost`, nothing leaves the machine.
+
+| Option | Description | Default |
+|--------|-------------|---------|
+| `llm.generate_patch` | The LLM writes the code | false |
+| `llm.codegen_timeout_seconds` | Timeout of a code generation call | 180 |
+| `llm.max_output_tokens` | Size cap of the generated answer | 8192 |
+| `llm.max_codegen_input_chars` | Total size of the files sent | 60000 |
+| `llm.ollama_num_ctx` | Ollama context window, used by every call | 32768 |
+
+### Local models with Ollama
+
+```bash
+ollama pull qwen2.5:7b
+ollama serve            # if it is not already running
+```
+
+Small local models are enough to try the flow, not to trust it. In a trial on an 8 GB GPU,
+`qwen2.5:7b` and `qwen2.5-coder:7b` handled a one-function change, but often forgot an import,
+failed to fix their own mistake, or could not implement accent stripping. Expect to read every
+diff, and to fall back to `apply` or a larger model.
+
+### Which repository it changes
+
+Freeflow works on the repository that holds its own code (the parent folder of `featureflow/`).
+To use it on a project, put `featureflow/`, `cli/` and a `featureflow.yaml` in that project and set
+`security.allowed_write_roots` to the folders that may change.
 
 ## Configuration
 

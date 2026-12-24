@@ -8,7 +8,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from featureflow.artifacts import create_run_artifacts
+from featureflow.artifacts import PATCH_FILENAME, create_run_artifacts
 from featureflow.config import get_allowed_write_roots, get_project_root, load_config
 from featureflow.github_pr import PullRequestError, publish_pull_request
 from featureflow.ids import generate_run_id
@@ -44,6 +44,7 @@ ALLOWED_ARTIFACTS = {
     "run-report.md",
     "risk-report.md",
     "pr-comment.md",
+    PATCH_FILENAME,
 }
 
 
@@ -83,6 +84,8 @@ def _normalize_run_payload(data: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(edits, dict):
         edits = {}
     edits.setdefault("patch_text", "")
+    edits.setdefault("patch_note", "")
+    edits.setdefault("applied_diff", "")
     normalized["edits"] = edits
 
     approvals_state = normalized.get("approvals_state")
@@ -359,4 +362,5 @@ def get_run_artifact(run_id: str, name: str) -> FileResponse:
     if not artifact_path.exists() or not artifact_path.is_file():
         raise HTTPException(status_code=404, detail="Artifact not found")
 
-    return FileResponse(path=artifact_path, filename=name, media_type="text/markdown")
+    media_type = "text/plain" if name.endswith(".diff") else "text/markdown"
+    return FileResponse(path=artifact_path, filename=name, media_type=media_type)

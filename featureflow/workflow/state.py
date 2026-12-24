@@ -51,8 +51,14 @@ class EditsState(BaseModel):
     proposed_steps: list[ProposedStep] = Field(default_factory=list)
     selected_step_id: str | None = None
     applied_files: list[str] = Field(default_factory=list)
-    patch_text: str = ""
+    patch_text: str = ""  # the pending patch only: not applied yet
+    patch_note: str = ""  # why there is no pending patch
+    applied_diff: str = ""  # every patch applied in this run, in order
     branch_name: str = ""
+
+
+def append_applied_diff(applied_diff: str, patch_text: str) -> str:
+    return applied_diff + (patch_text if patch_text.endswith("\n") else f"{patch_text}\n")
 
 
 class TestsState(BaseModel):

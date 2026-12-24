@@ -1,5 +1,6 @@
 interface DiffViewerProps {
   diffText: string;
+  title?: string;
 }
 
 type DiffLineType = "header" | "remove" | "add" | "context";
@@ -18,7 +19,15 @@ function getDiffLineType(line: string): DiffLineType {
   return "context";
 }
 
-export function DiffViewer({ diffText }: DiffViewerProps): JSX.Element {
+// Control and format characters (bidi overrides, zero-width, ANSI escape) can make a line
+// read differently from what will be applied, so they are shown as \u{...}.
+function escapeHidden(line: string): string {
+  return line
+    .replace(/\r$/, "")
+    .replace(/(?!\t)[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (char) => `\\u{${char.codePointAt(0)!.toString(16)}}`);
+}
+
+export function DiffViewer({ diffText, title = "Diff" }: DiffViewerProps): JSX.Element {
   if (!diffText) {
     return (
       <section className="card">
@@ -31,14 +40,14 @@ export function DiffViewer({ diffText }: DiffViewerProps): JSX.Element {
   const lines = diffText.split("\n");
   return (
     <section className="card">
-      <h3>Diff</h3>
+      <h3>{title}</h3>
       <div className="diff">
         {lines.map((line, i) => {
           const type = getDiffLineType(line);
           const key = `${i}-${type}-${line.slice(0, 20)}`;
           return (
             <div key={key} className={`diff-line diff-line--${type}`}>
-              {line || "\u00A0"}
+              {escapeHidden(line) || "\u00A0"}
             </div>
           );
         })}

@@ -189,4 +189,80 @@ describe("RunDetailPage", () => {
     fireEvent.click(await screen.findByRole("button", { name: "Abrir PR no GitHub" }));
     expect(await screen.findByText("GitHub integration is disabled")).toBeInTheDocument();
   });
+
+  it("shows the pending LLM patch in the diff viewer instead of the working tree diff", async () => {
+    mockFinalized({
+      status: "WAITING_APPROVAL_PATCH",
+      approvals_state: { pending_gate: "patch" },
+      context: { current_diff: "+line from the working tree" },
+      edits: { patch_text: "+line from the proposed patch" },
+    });
+
+    renderDetailRoute();
+
+    expect(await screen.findByText("+line from the proposed patch")).toBeInTheDocument();
+    expect(screen.queryByText("+line from the working tree")).not.toBeInTheDocument();
+  });
+
+  it("falls back to the working tree diff when there is no patch", async () => {
+    mockFinalized({
+      context: { current_diff: "+line from the working tree" },
+      edits: { patch_text: "" },
+    });
+
+    renderDetailRoute();
+
+    expect(await screen.findByText("+line from the working tree")).toBeInTheDocument();
+  });
+
+  it("shows the applied patches when nothing is pending", async () => {
+    mockFinalized({
+      context: { current_diff: "+line from the working tree" },
+      edits: { patch_text: "", applied_diff: "+line from the applied patches" },
+    });
+
+    renderDetailRoute();
+
+    expect(await screen.findByText("+line from the applied patches")).toBeInTheDocument();
+    expect(screen.queryByText("+line from the working tree")).not.toBeInTheDocument();
+  });
+
+  it("shows the pending patch before the applied ones", async () => {
+    mockFinalized({
+      status: "WAITING_APPROVAL_PATCH",
+      approvals_state: { pending_gate: "patch" },
+      context: { current_diff: "+line from the working tree" },
+      edits: { patch_text: "+line from the proposed patch", applied_diff: "+line from the applied patches" },
+    });
+
+    renderDetailRoute();
+
+    expect(await screen.findByText("+line from the proposed patch")).toBeInTheDocument();
+    expect(screen.queryByText("+line from the applied patches")).not.toBeInTheDocument();
+  });
+
+  it("says that approving applies nothing when the patch gate only shows applied changes", async () => {
+    mockFinalized({
+      status: "WAITING_APPROVAL_PATCH",
+      approvals_state: { pending_gate: "patch" },
+      edits: { patch_text: "", applied_diff: "+line from the applied patches" },
+    });
+
+    renderDetailRoute();
+
+    expect(await screen.findByText("+line from the applied patches")).toBeInTheDocument();
+    expect(screen.getByRole("heading", { name: /approving applies nothing/ })).toBeInTheDocument();
+  });
+
+  it("keeps the plain diff heading when there is a patch to approve", async () => {
+    mockFinalized({
+      status: "WAITING_APPROVAL_PATCH",
+      approvals_state: { pending_gate: "patch" },
+      edits: { patch_text: "+line from the proposed patch", applied_diff: "+line from the applied patches" },
+    });
+
+    renderDetailRoute();
+
+    expect(await screen.findByRole("heading", { name: "Diff" })).toBeInTheDocument();
+  });
 });

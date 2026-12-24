@@ -10,6 +10,8 @@ def _run_git(args: list[str], repo_path: Path) -> str:
         cwd=repo_path,
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         check=False,
     )
     if result.returncode != 0:
@@ -42,6 +44,22 @@ def get_current_diff(repo_path: str | Path) -> str:
 
 def get_status_porcelain(repo_path: str | Path) -> str:
     return _run_git(["status", "--porcelain"], Path(repo_path))
+
+
+def list_repo_files(repo_path: str | Path) -> list[str]:
+    """Tracked plus untracked-but-not-ignored files (repo-relative, posix), sorted."""
+    repo = Path(repo_path)
+    result = subprocess.run(
+        ["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+        cwd=repo,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr.decode("utf-8", errors="replace").strip() or "git ls-files failed")
+    paths = result.stdout.decode("utf-8", errors="replace").split("\0")
+    # --cached still lists files deleted from the working tree.
+    return sorted({path for path in paths if path and (repo / path).is_file()})
 
 
 def get_changed_files(repo_path: str | Path) -> list[str]:

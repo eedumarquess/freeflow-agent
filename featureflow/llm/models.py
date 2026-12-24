@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class PlannerOutput(BaseModel):
@@ -25,6 +25,38 @@ class ProposerOutput(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     steps: list[ProposedStepOutput] = Field(default_factory=list)
+
+
+class CodeEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    old_text: str = Field(min_length=1)
+    new_text: str
+
+
+class FileChange(BaseModel):
+    """``modify`` carries edits; ``create`` carries the whole content."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1)
+    action: Literal["modify", "create"]
+    edits: list[CodeEdit] | None = None
+    content: str | None = None
+
+    @model_validator(mode="after")
+    def _check_shape(self) -> "FileChange":
+        if self.action == "modify" and (not self.edits or self.content is not None):
+            raise ValueError("modify requires a non-empty 'edits' and no 'content'")
+        if self.action == "create" and (self.content is None or self.edits):
+            raise ValueError("create requires 'content' and no 'edits'")
+        return self
+
+
+class CodeChangesOutput(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    files: list[FileChange] = Field(min_length=1)
 
 
 class DiagnosisOutput(BaseModel):

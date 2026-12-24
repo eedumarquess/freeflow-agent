@@ -16,3 +16,7 @@ class DiffTooLargeError(Exception):
 class PatchApplyError(Exception):
     pass
 
+
+class PatchBuildError(Exception):
+    attempts: int = 0  # LLM calls made by generate_patch before giving up
+

@@ -18,6 +18,14 @@ DEFAULT_LLM_CONFIG = {
     "max_repo_tree_entries": 250,
     "max_diff_chars": 12000,
     "max_key_file_chars": 6000,
+    # Code generation only (other LLM calls use timeout_seconds and no output cap);
+    # ollama_num_ctx is the exception and applies to every Ollama call.
+    "codegen_timeout_seconds": 180,
+    "max_output_tokens": 8192,
+    "max_codegen_input_chars": 60000,
+    "ollama_num_ctx": 32768,
+    # Opt-in: PROPOSE_CHANGES asks the LLM for code and the PATCH gate applies it.
+    "generate_patch": False,
 }
 
 SUPPORTED_LLM_PROVIDERS = ("openai", "anthropic", "gemini", "ollama")
@@ -97,6 +105,8 @@ def get_llm_config(cfg: dict[str, Any]) -> dict[str, Any]:
     merged = dict(DEFAULT_LLM_CONFIG)
     merged.update(llm_cfg_raw)
     merged["enabled"] = bool(merged.get("enabled", False))
+    # Strictly the boolean: a quoted "false" must not turn code generation on.
+    merged["generate_patch"] = merged.get("generate_patch") is True
     merged["provider"] = (
         str(merged.get("provider", DEFAULT_LLM_CONFIG["provider"])).strip().lower()
         or DEFAULT_LLM_CONFIG["provider"]
@@ -118,6 +128,9 @@ def get_llm_config(cfg: dict[str, Any]) -> dict[str, Any]:
         1,
         _to_int(merged.get("max_key_file_chars"), DEFAULT_LLM_CONFIG["max_key_file_chars"]),
     )
+    for key in ("codegen_timeout_seconds", "max_output_tokens", "max_codegen_input_chars", "ollama_num_ctx"):
+        value = _to_int(merged.get(key), DEFAULT_LLM_CONFIG[key])
+        merged[key] = value if value > 0 else DEFAULT_LLM_CONFIG[key]
     return merged
 
 

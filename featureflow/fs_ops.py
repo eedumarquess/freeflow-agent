@@ -8,7 +8,7 @@ from .config import get_allowed_write_roots, get_project_root, load_config
 from .errors import DiffTooLargeError, FileTooLargeError, PatchApplyError, PathNotAllowedError
 from .storage import read_run, write_run
 from .time_utils import utc_now_iso
-from .unified_diff import apply_hunks, parse_unified_diff, relpath_and_kind
+from .unified_diff import apply_hunks, parse_unified_diff, relpath_and_kind, split_lines
 
 
 DEFAULT_MAX_FILE_BYTES = 512 * 1024
@@ -53,7 +53,7 @@ def _load_cfg() -> dict:
     return load_config(override)
 
 
-def _limits_from_cfg(cfg: dict) -> tuple[int, int, int]:
+def limits_from_cfg(cfg: dict) -> tuple[int, int, int]:
     security = cfg.get("security", {}) if isinstance(cfg, dict) else {}
     fs_cfg = security.get("fs_ops", {}) if isinstance(security, dict) else {}
     if not isinstance(fs_cfg, dict):
@@ -66,8 +66,8 @@ def _limits_from_cfg(cfg: dict) -> tuple[int, int, int]:
 
 def inspect_patch_limits(unified_diff_text: str, cfg: dict | None = None) -> dict[str, Any]:
     active_cfg = cfg if cfg is not None else _load_cfg()
-    _, max_diff_lines, max_files_changed = _limits_from_cfg(active_cfg)
-    diff_lines = len(unified_diff_text.splitlines())
+    _, max_diff_lines, max_files_changed = limits_from_cfg(active_cfg)
+    diff_lines = len(split_lines(unified_diff_text))
     patches = parse_unified_diff(unified_diff_text)
     files_changed = len(patches)
 
@@ -108,7 +108,7 @@ def _is_relative_to(path: Path, root: Path) -> bool:
         return False
 
 
-def _reject_traversal(raw: str) -> None:
+def reject_traversal(raw: str) -> None:
     if "\x00" in raw:
         raise PathNotAllowedError("Path contains NUL byte")
     normalized = raw.replace("\\", "/")
@@ -117,7 +117,7 @@ def _reject_traversal(raw: str) -> None:
         raise PathNotAllowedError(f"Path traversal not allowed: {raw!r}")
 
 
-def _validate_allowed_path(abs_path: Path, allowed_roots: list[str], repo_root: Path) -> None:
+def validate_allowed_path(abs_path: Path, allowed_roots: list[str], repo_root: Path) -> None:
     abs_path = abs_path.resolve(strict=False)
     for root in allowed_roots:
         root_path = Path(root)
@@ -131,13 +131,13 @@ def _validate_allowed_path(abs_path: Path, allowed_roots: list[str], repo_root: 
 
 def _resolve_and_validate_path(path: str | Path, allowed_roots: list[str], repo_root: Path) -> Path:
     raw = str(path)
-    _reject_traversal(raw)
+    reject_traversal(raw)
     abs_path = Path(raw)
     if not abs_path.is_absolute():
         abs_path = (repo_root / abs_path).resolve(strict=False)
     else:
         abs_path = abs_path.resolve(strict=False)
-    _validate_allowed_path(abs_path, allowed_roots, repo_root)
+    validate_allowed_path(abs_path, allowed_roots, repo_root)
     return abs_path
 
 
@@ -146,7 +146,7 @@ def read_file(path: str | Path) -> str:
     cfg = _load_cfg()
     repo_root = get_project_root()
     allowed_roots = get_allowed_write_roots(cfg)
-    max_file_bytes, _, _ = _limits_from_cfg(cfg)
+    max_file_bytes, _, _ = limits_from_cfg(cfg)
 
     try:
         abs_path = _resolve_and_validate_path(path, allowed_roots, repo_root)
@@ -186,7 +186,7 @@ def write_file(path: str | Path, content: str) -> None:
     cfg = _load_cfg()
     repo_root = get_project_root()
     allowed_roots = get_allowed_write_roots(cfg)
-    max_file_bytes, _, _ = _limits_from_cfg(cfg)
+    max_file_bytes, _, _ = limits_from_cfg(cfg)
 
     try:
         data = content.encode("utf-8")
@@ -224,10 +224,10 @@ def apply_patch(root_dir: str | Path, unified_diff_text: str, *, enforce_limits:
     cfg = _load_cfg()
     repo_root = get_project_root()
     allowed_roots = get_allowed_write_roots(cfg)
-    max_file_bytes, max_diff_lines, _ = _limits_from_cfg(cfg)
+    max_file_bytes, max_diff_lines, _ = limits_from_cfg(cfg)
 
     try:
-        if enforce_limits and len(unified_diff_text.splitlines()) > max_diff_lines:
+        if enforce_limits and len(split_lines(unified_diff_text)) > max_diff_lines:
             raise DiffTooLargeError(f"Diff too large: exceeds {max_diff_lines} lines")
         limits = inspect_patch_limits(unified_diff_text, cfg=cfg)
         if enforce_limits and limits["violations"]:
@@ -241,12 +241,12 @@ def apply_patch(root_dir: str | Path, unified_diff_text: str, *, enforce_limits:
 
         for fp in patches:
             rel, kind = relpath_and_kind(fp)
-            _reject_traversal(rel)
+            reject_traversal(rel)
             rel_path = Path(rel)
             if rel_path.is_absolute():
                 raise PatchApplyError(f"Absolute paths not allowed in patch: {rel}")
             target_abs = (root_abs / rel_path).resolve(strict=False)
-            _validate_allowed_path(target_abs, allowed_roots, repo_root)
+            validate_allowed_path(target_abs, allowed_roots, repo_root)
 
             if kind == "add":
                 if target_abs.exists():
@@ -258,7 +258,8 @@ def apply_patch(root_dir: str | Path, unified_diff_text: str, *, enforce_limits:
                 size = target_abs.stat().st_size
                 if size > max_file_bytes:
                     raise FileTooLargeError(f"File too large to patch: {target_abs} ({size} bytes)")
-                original = target_abs.read_text(encoding="utf-8")
+                with target_abs.open(encoding="utf-8", newline="") as handle:
+                    original = handle.read()
 
             if kind == "delete":
                 if fp.hunks:
@@ -270,7 +271,7 @@ def apply_patch(root_dir: str | Path, unified_diff_text: str, *, enforce_limits:
                 if len(data) > max_file_bytes:
                     raise FileTooLargeError(f"Patched file exceeds max_file_bytes: {target_abs}")
                 target_abs.parent.mkdir(parents=True, exist_ok=True)
-                target_abs.write_text(new_content, encoding="utf-8")
+                target_abs.write_bytes(data)
                 bytes_written_total += len(data)
 
             changed.append(rel_path.as_posix())
