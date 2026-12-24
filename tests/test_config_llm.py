@@ -89,7 +89,7 @@ def test_get_llm_config_config_api_key_overrides_env(monkeypatch: pytest.MonkeyP
 
 
 def test_supported_providers_include_all_four() -> None:
-    assert set(SUPPORTED_LLM_PROVIDERS) == {"openai", "anthropic", "gemini", "ollama"}
+    assert set(SUPPORTED_LLM_PROVIDERS) == {"openai", "anthropic", "gemini", "ollama", "opencode"}
 
 
 def test_default_llm_config_has_base_url() -> None:

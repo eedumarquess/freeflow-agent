@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .config import get_project_root
 from .run_state import RunStatus, coerce_status, is_valid_transition
 from .time_utils import utc_now_iso
 
@@ -32,10 +33,6 @@ GATE_TRANSITIONS = {
 }
 
 
-def _repo_root() -> Path:
-    return Path(__file__).resolve().parents[1]
-
-
 def _is_relative_to(path: Path, root: Path) -> bool:
     try:
         path.relative_to(root)
@@ -46,7 +43,7 @@ def _is_relative_to(path: Path, root: Path) -> bool:
 
 def validate_write_path(path: Path, allowed_roots: list[str]) -> None:
     path = path.resolve()
-    repo_root = _repo_root()
+    repo_root = get_project_root()
     for root in allowed_roots:
         root_path = (repo_root / root).resolve()
         if path == root_path or _is_relative_to(path, root_path):

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import os
 import re
 import subprocess
 from pathlib import Path
 from typing import Any
 
+from .config import REPO_ENV_VAR
 from .storage import append_command
 from .time_utils import utc_now_iso
 
@@ -52,6 +54,8 @@ def run_command(
     if not is_command_allowed(cmd, allowed_commands, allowed_prefixes):
         raise PermissionError(f"Command not allowed: {cmd}")
 
+    # The command runs the target's own code: it must not be pointed back at a repository by freeflow.
+    env = {key: value for key, value in os.environ.items() if key != REPO_ENV_VAR}
     started_at = utc_now_iso()
     try:
         result = subprocess.run(
@@ -62,6 +66,7 @@ def run_command(
             check=False,
             shell=False,
             cwd=cwd,
+            env=env,
         )
         finished_at = utc_now_iso()
         record = {

@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Callable
 
@@ -121,16 +125,20 @@ def _system_instruction() -> str:
     return "Return only valid JSON with no extra text."
 
 
+def _user_message(prompt: str, input_payload: dict[str, Any]) -> str:
+    request_json = json.dumps(input_payload, ensure_ascii=False, indent=2)
+    return f"{prompt}\n\nInput JSON:\n{request_json}"
+
+
 def _build_messages(prompt: str, input_payload: dict[str, Any]) -> list:
     """Build [system, human] messages for any provider (LangChain message types)."""
-    request_json = json.dumps(input_payload, ensure_ascii=False, indent=2)
     try:
         from langchain_core.messages import HumanMessage, SystemMessage
     except Exception as exc:
         raise LLMServiceError("langchain_core messages not available") from exc
     return [
         SystemMessage(content=_system_instruction()),
-        HumanMessage(content=f"{prompt}\n\nInput JSON:\n{request_json}"),
+        HumanMessage(content=_user_message(prompt, input_payload)),
     ]
 
 
@@ -245,11 +253,143 @@ def _invoke_ollama(prompt: str, input_payload: dict[str, Any], llm_cfg: dict[str
     return _response_to_text(response)
 
 
+# opencode is an agent CLI: here it must behave as a plain model, with no tools and no local context.
+_SAFE_MODEL_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]*")  # never starts like a flag
+# Not a config key: with --repo the config belongs to the target, and this runs before any gate.
+_OPENCODE_PATH_ENV_VAR = "FEATUREFLOW_OPENCODE_PATH"
+_MAX_ERROR_CHARS = 300
+
+
+def _opencode_executable() -> str:
+    configured = os.getenv(_OPENCODE_PATH_ENV_VAR, "").strip()
+    if configured:
+        path = Path(configured)
+        if not path.is_absolute():
+            raise LLMServiceError(f"{_OPENCODE_PATH_ENV_VAR} must be an absolute path to the opencode executable")
+    else:
+        found = shutil.which("opencode")
+        # A relative hit comes from the current directory (Windows looks there first),
+        # which may be the repository being worked on.
+        if not found or not os.path.isabs(found):
+            raise LLMServiceError(
+                f"opencode executable not found on PATH: install it or set {_OPENCODE_PATH_ENV_VAR}"
+            )
+        path = Path(found)
+    # The npm shim runs through cmd.exe, which would reinterpret the arguments.
+    if path.suffix.lower() in (".cmd", ".bat"):
+        path = path.parent / "node_modules" / "opencode-ai" / "bin" / "opencode.exe"
+    if not path.is_file():
+        raise LLMServiceError(f"opencode executable not found: {path}")
+    return str(path)
+
+
+def _opencode_env(model: str, work_dir: Path, config_dir: Path) -> dict[str, str]:
+    """Parent environment without its opencode settings. XDG_DATA_HOME stays: the Zen key is there."""
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("OPENCODE_")}
+    deny_all: dict[str, Any] = {"permission": {"*": "deny"}, "tools": {"*": False}}
+    inline_config = {
+        "autoupdate": False,
+        "share": "disabled",
+        "enabled_providers": [model.split("/", 1)[0]],
+        **deny_all,
+        "agent": {"freeflow": {"mode": "primary", "prompt": _system_instruction(), **deny_all}},
+    }
+    env.update(
+        PWD=str(work_dir),  # without it (and --dir) opencode reads the parent's project
+        XDG_CONFIG_HOME=str(config_dir),
+        OPENCODE_DISABLE_PROJECT_CONFIG="1",
+        OPENCODE_DISABLE_CLAUDE_CODE="1",
+        OPENCODE_CONFIG_CONTENT=json.dumps(inline_config),
+    )
+    return env
+
+
+def _opencode_answer(returncode: int, stdout: str, stderr: str) -> str:
+    """Text of the answer from the JSON events, one per line."""
+    events: list[tuple[str, dict[str, Any]]] = []
+    failure = ""
+    # Only "\n": JSON strings may hold U+2028, which splitlines() would break on.
+    for line in stdout.split("\n"):
+        try:
+            event = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        part = event.get("part") if isinstance(event.get("part"), dict) else {}
+        kind = str(event.get("type"))
+        if kind == "tool_use" or part.get("type") == "tool":
+            raise LLMServiceError("opencode tried to use a tool; the answer was discarded")
+        if kind == "error" and not failure:
+            error = event.get("error") if isinstance(event.get("error"), dict) else {}
+            data = error.get("data") if isinstance(error.get("data"), dict) else {}
+            failure = str(data.get("message") or error.get("name") or "unknown error")
+        events.append((kind, part))
+
+    if failure:
+        raise LLMServiceError(f"opencode error: {failure[:_MAX_ERROR_CHARS]}")
+    if returncode != 0:
+        raise LLMServiceError(f"opencode exited with code {returncode}: {stderr.strip()[-_MAX_ERROR_CHARS:]}")
+    text = "".join(str(part.get("text") or "") for kind, part in events if kind == "text")
+    if not text:
+        raise LLMServiceError("opencode returned no text")
+    return text
+
+
+def _invoke_opencode(prompt: str, input_payload: dict[str, Any], llm_cfg: dict[str, Any]) -> str:
+    model = str(llm_cfg.get("model") or "")
+    if not _SAFE_MODEL_NAME.fullmatch(model):
+        raise LLMServiceError(f"Invalid opencode model name: {model[:_MAX_ERROR_CHARS]!r}")
+    executable = _opencode_executable()
+    timeout_seconds = int(llm_cfg["timeout_seconds"])
+    message = _user_message(prompt, input_payload)
+
+    try:
+        # Files, not pipes: a child that does not read, or a process it leaves behind holding
+        # the output, would keep subprocess.run waiting past the timeout.
+        with (
+            tempfile.TemporaryDirectory(prefix="freeflow-opencode-", ignore_cleanup_errors=True) as tmp,
+            tempfile.TemporaryFile() as stdin,
+            tempfile.TemporaryFile() as stdout,
+            tempfile.TemporaryFile() as stderr,
+        ):
+            work_dir, config_dir = Path(tmp) / "work", Path(tmp) / "config"
+            work_dir.mkdir()
+            config_dir.mkdir()
+            stdin.write(message.encode("utf-8", errors="replace"))
+            stdin.seek(0)
+            command = [executable, "run", "-m", model, "--format", "json", "--pure"]
+            command += ["--agent", "freeflow", "--title", "freeflow", "--dir", str(work_dir)]
+            result = subprocess.run(
+                command,
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+                cwd=work_dir,
+                env=_opencode_env(model, work_dir, config_dir),
+                timeout=timeout_seconds,
+                check=False,
+            )
+            stdout.seek(0)
+            stderr.seek(0)
+            answer, errors = (stream.read().decode("utf-8", errors="replace") for stream in (stdout, stderr))
+    except subprocess.TimeoutExpired as exc:
+        raise LLMServiceError(
+            f"opencode timed out after {timeout_seconds}s. Free models have a usage limit, "
+            "and opencode retries silently when it is reached."
+        ) from exc
+    except OSError as exc:
+        raise LLMServiceError(f"opencode could not run: {exc}") from exc
+
+    return _opencode_answer(result.returncode, answer, errors)
+
+
 _PROVIDER_INVOKERS: dict[str, Callable[..., str]] = {
     "openai": _invoke_openai,
     "anthropic": _invoke_anthropic,
     "gemini": _invoke_gemini,
     "ollama": _invoke_ollama,
+    "opencode": _invoke_opencode,
 }
 
 

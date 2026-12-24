@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any
 
 import typer
 
@@ -13,13 +14,24 @@ from featureflow.artifacts import (
     create_run_artifacts,
     format_scope_warning,
 )
-from featureflow.config import get_allowed_write_roots, get_project_root, load_config
+from featureflow.config import (
+    ConfigNotFoundError,
+    RepoNotFoundError,
+    cli_command,
+    get_allowed_write_roots,
+    get_project_root,
+    get_target_repo,
+    get_tool_root,
+    load_config,
+    set_repo_override,
+)
 from featureflow.contracts import validate_change_request
 from featureflow.fs_ops import apply_patch, configure_run_logging, inspect_patch_limits
 from featureflow.github_pr import PullRequestError, publish_pull_request
 from featureflow.ids import generate_run_id
 from featureflow.llm.modes import MODES
 from featureflow.patch_builder import is_secret_name
+from featureflow.repo_init import init_target_repo
 from featureflow.shell import run_command
 from featureflow.storage import (
     GATE_FINAL,
@@ -51,6 +63,38 @@ from featureflow.workflow.state import append_applied_diff
 app = typer.Typer(add_completion=False)
 
 _APPLY_STATUSES = (STATUS_APPROVED_PLAN, STATUS_TESTS_FAILED, STATUS_WAITING_APPROVAL_PATCH)
+
+
+def _fail(message: str) -> typer.Exit:
+    typer.echo(message)
+    return typer.Exit(code=1)
+
+
+@app.callback()
+def main(
+    ctx: typer.Context,
+    repo: str | None = typer.Option(
+        None,
+        "--repo",
+        help="Repository to work on (default: FEATUREFLOW_REPO, else freeflow's own folder)",
+    ),
+) -> None:
+    if repo is not None:
+        if not repo.strip():
+            raise _fail("--repo needs a directory")
+        previous = set_repo_override(str(Path(repo).resolve()))
+        ctx.call_on_close(lambda: set_repo_override(previous))
+    try:
+        get_target_repo()
+    except RepoNotFoundError as exc:
+        raise _fail(str(exc)) from exc
+
+
+def _load_config() -> dict[str, Any]:
+    try:
+        return load_config()
+    except ConfigNotFoundError as exc:
+        raise _fail(str(exc)) from exc
 
 
 def _run_tests_for_run(
@@ -108,13 +152,13 @@ def _run_tests_for_run(
 
 def _print_gate_instruction(run_id: str, status: str) -> bool:
     if status == STATUS_WAITING_APPROVAL_PLAN:
-        typer.echo(f"Next: run python -m cli.main approve --run-id {run_id} --gate {GATE_PLAN}")
+        typer.echo(f"Next: run {cli_command()} approve --run-id {run_id} --gate {GATE_PLAN}")
         return True
     if status == STATUS_WAITING_APPROVAL_PATCH:
-        typer.echo(f"Next: run python -m cli.main approve --run-id {run_id} --gate {GATE_PATCH}")
+        typer.echo(f"Next: run {cli_command()} approve --run-id {run_id} --gate {GATE_PATCH}")
         return True
     if status == STATUS_WAITING_APPROVAL_FINAL:
-        typer.echo(f"Next: run python -m cli.main approve --run-id {run_id} --gate {GATE_FINAL}")
+        typer.echo(f"Next: run {cli_command()} approve --run-id {run_id} --gate {GATE_FINAL}")
         return True
     return False
 
@@ -165,6 +209,10 @@ def _discard_pending_patch(run_dir: Path) -> None:
 @app.command()
 def init() -> None:
     """Initialize project config and outputs directory."""
+    target = get_target_repo()
+    if target is not None:
+        _init_target(target)
+        return
     root = get_project_root()
     example_path = root / "featureflow.yaml.example"
     config_path = root / "featureflow.yaml"
@@ -175,6 +223,21 @@ def init() -> None:
     outputs_dir = root / "outputs" / "runs"
     outputs_dir.mkdir(parents=True, exist_ok=True)
     typer.echo("Initialized featureflow.yaml and outputs/runs/")
+
+
+def _init_target(target: Path) -> None:
+    example_path = get_tool_root() / "featureflow.yaml.example"
+    if not example_path.exists():
+        raise typer.BadParameter("featureflow.yaml.example not found")
+    try:
+        write_roots = init_target_repo(target, example_path)
+    except OSError as exc:
+        raise _fail(f"Could not initialize {target}: {exc}") from exc
+    if write_roots is None:
+        typer.echo(f"Kept the existing featureflow.yaml of {target}")
+        return
+    typer.echo(f"Initialized featureflow.yaml and outputs/runs/ in {target}")
+    typer.echo(f"Allowed write roots: {', '.join(write_roots)}")
 
 
 @app.command()
@@ -194,7 +257,7 @@ def run(
             typer.echo(f"Invalid mode '{mode}'. Expected one of: {', '.join(MODES)}")
             raise typer.Exit(code=1)
         inputs["mode"] = normalized_mode
-    cfg = load_config()
+    cfg = _load_config()
     root = get_project_root()
     run_id = generate_run_id()
     outputs_dir = str(root / cfg["runs"]["outputs_dir"])
@@ -215,7 +278,7 @@ def approve(
     gate: str = typer.Option(..., "--gate", help="Gate to approve: plan|patch|final"),
 ) -> None:
     """Approve a pending gate transition for a run."""
-    cfg = load_config()
+    cfg = _load_config()
     root = get_project_root()
     outputs_dir = str(root / cfg["runs"]["outputs_dir"])
     allowed_roots = get_allowed_write_roots(cfg)
@@ -242,7 +305,7 @@ def next_step(
     run_id: str = typer.Option(..., "--run-id", help="Run ID to inspect next action"),
 ) -> None:
     """Advance the run via LangGraph until pause point or terminal status."""
-    cfg = load_config()
+    cfg = _load_config()
     root = get_project_root()
     outputs_dir = str(root / cfg["runs"]["outputs_dir"])
     data = read_run(run_id, outputs_dir)
@@ -277,14 +340,14 @@ def test(
     run_id: str = typer.Argument(..., help="Run ID (e.g. from `python -m cli.main run`)"),
 ) -> None:
     """Run pytest via allowlist for a run_id."""
-    cfg = load_config()
+    cfg = _load_config()
     root = get_project_root()
     outputs_dir = str(root / cfg["runs"]["outputs_dir"])
     allowed_roots = get_allowed_write_roots(cfg)
     data = read_run(run_id, outputs_dir)
     edits = data.get("edits") if isinstance(data.get("edits"), dict) else {}
     if data.get("status") == STATUS_APPROVED_PATCH and edits.get("patch_text"):
-        typer.echo(f"The approved patch is not applied yet: run python -m cli.main next --run-id {run_id}")
+        typer.echo(f"The approved patch is not applied yet: run {cli_command()} next --run-id {run_id}")
         raise typer.Exit(code=1)
     try:
         _run_tests_for_run(run_id, cfg, root, outputs_dir, allowed_roots)
@@ -298,7 +361,7 @@ def test(
 @app.command()
 def validate(run_id: str = typer.Option(..., "--run-id", help="Run ID to validate contracts")) -> None:
     """Validate run contracts for a run_id."""
-    cfg = load_config()
+    cfg = _load_config()
     root = get_project_root()
     outputs_dir = str(root / cfg["runs"]["outputs_dir"])
 
@@ -320,7 +383,7 @@ def apply(
     patch_file: Path = typer.Argument(..., exists=True, file_okay=True, dir_okay=False),
 ) -> None:
     """Apply a unified diff after validating the run change contract."""
-    cfg = load_config()
+    cfg = _load_config()
     root = get_project_root()
     outputs_dir = str(root / cfg["runs"]["outputs_dir"])
     allowed_roots = get_allowed_write_roots(cfg)
@@ -405,7 +468,7 @@ def apply(
 @app.command()
 def pr(run_id: str = typer.Option(..., "--run-id", help="Finalized run to publish as a GitHub PR")) -> None:
     """Commit the run's files on agent/<run_id>, push it and open a PR with gh (needs github.enabled)."""
-    cfg = load_config()
+    cfg = _load_config()
     root = get_project_root()
     outputs_dir = str(root / cfg["runs"]["outputs_dir"])
     allowed_roots = get_allowed_write_roots(cfg)

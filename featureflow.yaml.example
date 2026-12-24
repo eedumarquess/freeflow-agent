@@ -42,7 +42,18 @@ security:
     - "web"
     - "cli"
 
-# Optional LLM integration. Which nodes call the LLM depends on llm.mode:
+# LLM integration, off by default. With enabled: true it runs through the OpenCode client
+# (https://opencode.ai), with no API key in this file: the story and repository context are sent to
+# the model's host (see README "OpenCode provider"; free Zen models currently refuse these calls).
+llm:
+  enabled: false
+  provider: "opencode"
+  generate_patch: false
+  # model: "opencode/deepseek-v4.1-flash-free"   # default; big-pickle, flint, iceman, tidepool train on your data
+  # timeout_seconds: 180
+  # The executable is "opencode" on PATH; the env var FEATUREFLOW_OPENCODE_PATH overrides it.
+
+# Which nodes call the LLM depends on llm.mode:
 #   cheap:    PLAN only (proposals come from "Likely Files"), smaller context, cheap_model if set
 #   standard: PLAN + PROPOSE_CHANGES (default)
 #   premium:  + DIAGNOSE (failure analysis) and REVIEW (diff review), premium_model if set
@@ -57,9 +68,9 @@ security:
 #   max_output_tokens: 8192
 #   max_codegen_input_chars: 60000  # total size of the files sent
 #   ollama_num_ctx: 32768           # Ollama context window, used by every call
-# Supported providers: openai | anthropic | gemini | ollama
+# Supported providers: openai | anthropic | gemini | ollama | opencode
 #
-# Example: Ollama (local, no API key) — uncomment and use:
+# Example: Ollama (local, no API key) — replace the llm block above with:
 # llm:
 #   enabled: true
 #   mode: "standard"
@@ -73,7 +84,7 @@ security:
 #   max_diff_chars: 12000
 #   max_key_file_chars: 6000
 #
-# Example: OpenAI (commented by default):
+# Example: OpenAI — replace the llm block above with:
 # llm:
 #   enabled: false
 #   provider: "openai"
@@ -93,3 +104,4 @@ security:
 #   anthropic: llm.api_key or ANTHROPIC_API_KEY
 #   gemini:    llm.api_key or GOOGLE_API_KEY or GEMINI_API_KEY
 #   ollama:    no key required; base_url defaults to http://localhost:11434
+#   opencode:  no key in this file; a key, if any, stays in opencode (opencode auth login)

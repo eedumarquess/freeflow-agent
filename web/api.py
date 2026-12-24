@@ -3,13 +3,19 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
 from featureflow.artifacts import PATCH_FILENAME, create_run_artifacts
-from featureflow.config import get_allowed_write_roots, get_project_root, load_config
+from featureflow.config import (
+    ConfigNotFoundError,
+    RepoNotFoundError,
+    get_allowed_write_roots,
+    get_project_root,
+    load_config,
+)
 from featureflow.github_pr import PullRequestError, publish_pull_request
 from featureflow.ids import generate_run_id
 from featureflow.storage import (
@@ -38,6 +44,12 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+@app.exception_handler(ConfigNotFoundError)
+@app.exception_handler(RepoNotFoundError)
+def _setup_error(_request: Request, exc: Exception) -> JSONResponse:
+    return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
 ALLOWED_ARTIFACTS = {
     "change-request.md",
     "test-plan.md",
@@ -60,7 +72,12 @@ class CreateRunRequest(BaseModel):
 
 
 def _runs_dir() -> Path:
-    return Path("outputs") / "runs"
+    """Runs folder of the repository being worked on (FEATUREFLOW_REPO is read on each call)."""
+    root = get_project_root()
+    try:
+        return root / load_config()["runs"]["outputs_dir"]
+    except Exception:  # reading runs must not depend on a valid config
+        return root / "outputs" / "runs"
 
 
 def _runs_dir_from_config() -> tuple[Path, str, list[str]]:

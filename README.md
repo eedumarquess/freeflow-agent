@@ -65,6 +65,9 @@ Each run generates versioned outputs in `outputs/runs/<run_id>/`:
 # Initialize project (creates featureflow.yaml and outputs/runs/)
 python -m cli.main init
 
+# Any command on another repository (see "Which repository it changes")
+python -m cli.main --repo <path> <command>
+
 # Start a new run with a story/feature description
 python -m cli.main run "your feature description here"
 
@@ -159,7 +162,7 @@ through `python -m cli.main apply <run_id> <patch_file>`. To have the LLM write 
 llm:
   enabled: true
   generate_patch: true    # only the boolean true turns it on
-  provider: "ollama"      # or openai | anthropic | gemini
+  provider: "ollama"      # or openai | anthropic | gemini | opencode
   model: "qwen2.5:7b"
 ```
 
@@ -208,9 +211,58 @@ diff, and to fall back to `apply` or a larger model.
 
 ### Which repository it changes
 
-Freeflow works on the repository that holds its own code (the parent folder of `featureflow/`).
-To use it on a project, put `featureflow/`, `cli/` and a `featureflow.yaml` in that project and set
-`security.allowed_write_roots` to the folders that may change.
+By default Freeflow works on the folder that holds its own code (the parent of `featureflow/`).
+To work on another repository, pass `--repo` before the command:
+
+```bash
+python -m cli.main --repo ../my-project init     # creates ../my-project/featureflow.yaml
+python -m cli.main --repo ../my-project run "your feature"
+```
+
+`FEATUREFLOW_REPO` does the same when `--repo` is absent (use it for the API). Config, run outputs,
+write roots, git and tests then belong to that repository. `init` allows writes in the top-level
+folders that contain `.py` files (plus `tests`), and keeps `outputs/` and `featureflow.yaml` out of
+git through `.git/info/exclude`. Those defaults make no root-level `.py` file writable: only files
+inside the listed folders can be changed.
+
+**Use `--repo` only on repositories you trust.** Running their tests runs their code, and their
+`featureflow.yaml` sets the allowed commands. Review `security` before the first run.
+
+Tests use the `python` of freeflow's environment; freeflow does not look for one in the target.
+Activate the target's virtualenv and start freeflow with the full path of its own interpreter (the one
+with freeflow's dependencies). On Windows that is not enough: a bare `python` runs the installation
+behind the interpreter running freeflow, ignoring virtualenvs, so put the full path of the target's
+`python.exe` in `tests.command` and in `security.allowed_commands`, for example
+`["C:/my-project/.venv/Scripts/python.exe", "-m", "pytest", "-q"]`.
+
+## OpenCode provider (`llm.provider: opencode`)
+
+Runs the LLM through the [OpenCode](https://opencode.ai) client (`npm install -g opencode-ai`),
+with the credentials from `opencode auth login`. The example config selects it but leaves the LLM
+off (`llm.enabled: false`).
+
+> **Free Zen models currently refuse these calls.** In a trial on 2026-12-23 (opencode 1.19.6),
+> `deepseek-v4.1-flash-free` answered a plain `opencode run` but rejected freeflow's request
+> (own system prompt, no tools) with "Free usage limit reached. Free models work in OpenCode".
+> A paid model should be needed; that has not been tested.
+
+```yaml
+llm:
+  enabled: true
+  provider: "opencode"
+  model: "opencode/deepseek-v4.1-flash-free"   # default; a name without "/" gets "opencode/"
+  timeout_seconds: 180                         # default
+```
+
+Each call runs in an empty temporary folder with every tool denied and without your project or
+global rules. If `opencode` is not on PATH, set the env var `FEATUREFLOW_OPENCODE_PATH` to the
+absolute path of the executable (it is deliberately not a `featureflow.yaml` setting). `temperature`
+and `max_output_tokens` are not applied. A timeout usually means the model refused the request and
+opencode kept retrying; the reason is in `~/.local/share/opencode/log/opencode.log`.
+
+**Privacy:** the story, the plan and the code in the context are sent to the model's host. Some free
+models (`big-pickle`, `flint`, `iceman`, `tidepool`) train on what they receive; the default does
+not train on or retain it. OpenCode also keeps its sessions, prompts included, in its local database.
 
 ## Configuration
 
@@ -256,7 +308,7 @@ github:
 llm:
   enabled: true
   mode: "standard"          # cheap | standard | premium
-  provider: "openai"   # openai | anthropic | gemini | ollama
+  provider: "openai"   # openai | anthropic | gemini | ollama | opencode
   model: "gpt-4.1-mini"
   api_key: "<your-key>"
   base_url: ""         # Ollama only; default http://localhost:11434
@@ -278,7 +330,7 @@ llm:
 | `security.allowed_commands` | Whitelist of executable commands | pytest, git |
 | `security.allowed_write_roots` | Directories allowed for writes | featureflow, tests, web, cli |
 | `llm.enabled` | Enable LLM integration | true |
-| `llm.provider` | LLM provider: openai, anthropic, gemini, ollama | openai |
+| `llm.provider` | LLM provider: openai, anthropic, gemini, ollama, opencode | openai |
 | `llm.model` | Model to use | gpt-4.1-mini |
 | `llm.base_url` | Ollama base URL (ignored by other providers) | "" (Ollama: http://localhost:11434) |
 | `llm.mode` | cheap, standard or premium | standard |
@@ -289,7 +341,7 @@ llm:
 | `quality.blocking` | Findings send the run back to the fix loop | false |
 | `github.enabled` / `github.auto_pr` | PR publishing / publish automatically at FINALIZE | false / false |
 
-**LLM auth / env (per provider):** `openai` → `OPENAI_API_KEY`; `anthropic` → `ANTHROPIC_API_KEY`; `gemini` → `GOOGLE_API_KEY` or `GEMINI_API_KEY`; `ollama` → no key required.
+**LLM auth / env (per provider):** `openai` → `OPENAI_API_KEY`; `anthropic` → `ANTHROPIC_API_KEY`; `gemini` → `GOOGLE_API_KEY` or `GEMINI_API_KEY`; `ollama` and `opencode` → no key in `featureflow.yaml`.
 
 ## Tech Stack
 
