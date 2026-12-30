@@ -76,3 +76,17 @@ def get_changed_files(repo_path: str | Path) -> list[str]:
         if path:
             files.append(path)
     return sorted(set(files))
+
+
+def get_dirty_files(repo_path: str | Path) -> list[str]:
+    """Every changed or untracked path, unquoted (-z); a rename is listed by its new name."""
+    out = _run_git(["status", "--porcelain", "-z", "--untracked-files=all"], Path(repo_path))
+    entries = iter(out.split("\0"))
+    files: list[str] = []
+    for entry in entries:
+        if not entry:
+            continue
+        files.append(entry[3:])
+        if {"R", "C"} & set(entry[:2]):
+            next(entries, None)  # the original path follows as its own entry
+    return files

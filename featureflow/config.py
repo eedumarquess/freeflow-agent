@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import os
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from .errors import CodedError
 
 REQUIRED_TOP_LEVEL = ("project", "runs", "security")
 DEFAULT_LLM_CONFIG = {
@@ -35,7 +38,10 @@ OPENCODE_DEFAULT_TIMEOUT_SECONDS = 180
 
 REPO_ENV_VAR = "FEATUREFLOW_REPO"
 _TOOL_ROOT = Path(__file__).resolve().parents[1]
-_repo_override: str | None = None  # the CLI's --repo, for one command only
+# The CLI's --repo, or the project of an API request: per thread and task, never shared.
+_repo_override: ContextVar[str | None] = ContextVar("repo_override", default=None)
+# A request naming a project must not be handed another repository's config by the env var.
+_own_config_only: ContextVar[bool] = ContextVar("own_config_only", default=False)
 
 
 class RepoNotFoundError(Exception):
@@ -69,14 +75,25 @@ def get_tool_root() -> Path:
 
 def set_repo_override(path: str | None) -> str | None:
     """Set the --repo target and return the previous one, to restore it afterwards."""
-    global _repo_override
-    previous, _repo_override = _repo_override, path
+    previous = _repo_override.get()
+    _repo_override.set(path)
     return previous
+
+
+def select_project(path: Path | None) -> None:
+    """The repository of an API request: ``path`` and its own featureflow.yaml, or the default.
+
+    Called on every request, also with None: a pipelined request starts from a copy of the
+    context of the one before it.
+    """
+    set_repo_override(None if path is None else str(path))
+    _own_config_only.set(path is not None)
 
 
 def get_target_repo() -> Path | None:
     """Repository chosen with --repo or FEATUREFLOW_REPO; None when neither is set."""
-    raw = _repo_override if _repo_override is not None else os.getenv(REPO_ENV_VAR, "")
+    override = _repo_override.get()
+    raw = override if override is not None else os.getenv(REPO_ENV_VAR, "")
     if not raw.strip():
         return None
     target = Path(raw).resolve()
@@ -98,7 +115,8 @@ def cli_command() -> str:
 
 def load_config(path: str | None = None) -> dict:
     root = get_project_root()
-    env_path = os.getenv("FEATUREFLOW_CONFIG_PATH")
+    own_config_only = _own_config_only.get()
+    env_path = None if own_config_only else os.getenv("FEATUREFLOW_CONFIG_PATH")
     selected_path = path or env_path
     config_path = Path(selected_path) if selected_path else root / "featureflow.yaml"
     if not config_path.is_absolute():
@@ -108,11 +126,28 @@ def load_config(path: str | None = None) -> dict:
         if not selected_path:
             message += f". Create it with: {cli_command()} init"
         raise ConfigNotFoundError(message)
-    data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    try:
+        data = yaml.safe_load(config_path.read_text(encoding="utf-8")) or {}
+    except (ValueError, yaml.YAMLError):
+        if not own_config_only:
+            raise
+        # The parser's message quotes lines of the file, which may hold an API key: unhandled,
+        # it would reach the server log.
+        raise CodedError("invalid_config", f"{config_path.name} is not valid") from None
     for key in REQUIRED_TOP_LEVEL:
         if key not in data:
             raise ValueError(f"Missing required config section: {key}")
+    if own_config_only:
+        _require_outputs_inside(root, data)
     return data
+
+
+def _require_outputs_inside(root: Path, data: dict) -> None:
+    """A project chosen in a request never reads or writes runs outside its repository."""
+    runs = data.get("runs")
+    outputs_dir = runs.get("outputs_dir") if isinstance(runs, dict) else None
+    if outputs_dir is not None and not (root / str(outputs_dir)).resolve().is_relative_to(root):
+        raise CodedError("invalid_config", "runs.outputs_dir must stay inside the project")
 
 
 def get_allowed_write_roots(cfg: dict) -> list[str]:

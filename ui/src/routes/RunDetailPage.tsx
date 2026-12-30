@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Link, useParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 
 import { ArtifactsPanel } from "../components/ArtifactsPanel";
 import { DiffViewer } from "../components/DiffViewer";
@@ -7,6 +7,7 @@ import { GateActions } from "../components/GateActions";
 import { GraphView } from "../components/GraphView";
 import { StatusBadge } from "../components/StatusBadge";
 import { createPullRequest, decideGate, getRun, getRunGraph, getRunMetrics, runNext } from "../lib/api";
+import { projectArgs, projectQuery } from "../lib/project";
 import type { Gate, RunData, RunGraph, RunMetrics } from "../types";
 
 function formatDuration(seconds: number | null | undefined): string {
@@ -37,6 +38,9 @@ function formatIsoDate(iso: string | null | undefined): string {
 
 export function RunDetailPage(): JSX.Element {
   const { runId = "" } = useParams();
+  const [searchParams] = useSearchParams();
+  const project = searchParams.get("projeto");
+  const backTo = project ? `/runs${projectQuery(project)}` : "/";
   const [run, setRun] = useState<RunData | null>(null);
   const [graph, setGraph] = useState<RunGraph | null>(null);
   const [metrics, setMetrics] = useState<RunMetrics | null>(null);
@@ -53,9 +57,9 @@ export function RunDetailPage(): JSX.Element {
     setError("");
     try {
       const [runData, graphData, metricsData] = await Promise.all([
-        getRun(runId),
-        getRunGraph(runId),
-        getRunMetrics(runId),
+        getRun(runId, ...projectArgs(project)),
+        getRunGraph(runId, ...projectArgs(project)),
+        getRunMetrics(runId, ...projectArgs(project)),
       ]);
       setRun(runData);
       setGraph(graphData);
@@ -65,7 +69,7 @@ export function RunDetailPage(): JSX.Element {
     } finally {
       setLoading(false);
     }
-  }, [runId]);
+  }, [runId, project]);
 
   useEffect(() => {
     void loadData();
@@ -77,7 +81,7 @@ export function RunDetailPage(): JSX.Element {
       setDecisionMessage("");
       setError("");
       try {
-        const result = await decideGate(runId, gate, approved, note);
+        const result = await decideGate(runId, gate, approved, note, ...projectArgs(project));
         setDecisionMessage(`Gate ${gate} ${result.decision}.`);
         await loadData();
       } catch (err) {
@@ -86,21 +90,21 @@ export function RunDetailPage(): JSX.Element {
         setDecisionLoading(false);
       }
     },
-    [loadData, runId],
+    [loadData, runId, project],
   );
 
   const onNext = useCallback(async () => {
     setNextLoading(true);
     setError("");
     try {
-      await runNext(runId);
+      await runNext(runId, ...projectArgs(project));
       await loadData();
     } catch (err) {
       setError((err as Error).message);
     } finally {
       setNextLoading(false);
     }
-  }, [loadData, runId]);
+  }, [loadData, runId, project]);
 
   if (loading) {
     return <p className="page">Loading run details...</p>;
@@ -110,7 +114,7 @@ export function RunDetailPage(): JSX.Element {
     return (
       <main className="page">
         <p className="error">{error}</p>
-        <Link to="/">Back</Link>
+        <Link to={backTo}>Back</Link>
       </main>
     );
   }
@@ -119,7 +123,7 @@ export function RunDetailPage(): JSX.Element {
     return (
       <main className="page">
         <p className="error">Run not found.</p>
-        <Link to="/">Back</Link>
+        <Link to={backTo}>Back</Link>
       </main>
     );
   }
@@ -144,7 +148,7 @@ export function RunDetailPage(): JSX.Element {
     setPrLoading(true);
     setPrError("");
     try {
-      const updated = await createPullRequest(run.run_id);
+      const updated = await createPullRequest(run.run_id, ...projectArgs(project));
       setRun(updated);
     } catch (err) {
       setPrError(err instanceof Error ? err.message : String(err));
@@ -162,7 +166,7 @@ export function RunDetailPage(): JSX.Element {
     <main className="page">
       <header className="detail-header">
         <div>
-          <Link to="/">Back</Link>
+          <Link to={backTo}>Back</Link>
           <h1>Run {run.run_id}</h1>
         </div>
         <StatusBadge status={run.status} />
@@ -324,7 +328,7 @@ export function RunDetailPage(): JSX.Element {
         </section>
       </div>
 
-      <ArtifactsPanel runId={run.run_id} />
+      <ArtifactsPanel runId={run.run_id} project={project} />
       <DiffViewer diffText={diffText} title={diffTitle} />
       {graph && <GraphView nodes={graph.nodes} />}
     </main>

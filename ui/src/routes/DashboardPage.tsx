@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
-import { Link, useNavigate } from "react-router-dom";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 
-import { createRun, listRuns, type LlmMode } from "../lib/api";
+import { createRun, getProjectStatus, listRuns, type LlmMode } from "../lib/api";
+import { projectArgs, projectName, projectQuery } from "../lib/project";
+import { textoDoProblema, type Problema } from "../lib/textos";
+import { ProblemNotice } from "../components/ProblemNotice";
+import { ProjectSummary } from "../components/ProjectSummary";
 import { StatusBadge } from "../components/StatusBadge";
-import type { RunData } from "../types";
+import type { ProjectStatus, RunData } from "../types";
 
 function sortByUpdatedAt(items: RunData[]): RunData[] {
   return [...items].sort((a, b) => (b.updated_at ?? "").localeCompare(a.updated_at ?? ""));
@@ -18,6 +22,10 @@ function formatDuration(seconds: number | null | undefined): string {
 
 export function DashboardPage(): JSX.Element {
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const project = searchParams.get("projeto");
+  const [status, setStatus] = useState<ProjectStatus | null>(null);
+  const [statusError, setStatusError] = useState("");
   const [runs, setRuns] = useState<RunData[]>([]);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
@@ -25,19 +33,40 @@ export function DashboardPage(): JSX.Element {
   const [newRunStory, setNewRunStory] = useState("");
   const [newRunMode, setNewRunMode] = useState<LlmMode | "">("");
   const [creating, setCreating] = useState(false);
-  const [createError, setCreateError] = useState("");
+  const [createError, setCreateError] = useState<Problema | null>(null);
 
   const refreshRuns = useCallback(() => {
-    listRuns()
+    listRuns(...projectArgs(project))
       .then((data) => setRuns(sortByUpdatedAt(data)))
-      .catch((err: Error) => setError(err.message));
-  }, []);
+      .catch((err: Error) => setError(textoDoProblema(err)));
+  }, [project]);
+
+  useEffect(() => {
+    if (!project) {
+      return;
+    }
+    let alive = true;
+    getProjectStatus(project)
+      .then((data) => {
+        if (alive) {
+          setStatus(data);
+        }
+      })
+      .catch((err: Error) => {
+        if (alive) {
+          setStatusError(textoDoProblema(err));
+        }
+      });
+    return () => {
+      alive = false;
+    };
+  }, [project]);
 
   useEffect(() => {
     let alive = true;
     setLoading(true);
     setError("");
-    listRuns()
+    listRuns(...projectArgs(project))
       .then((data) => {
         if (alive) {
           setRuns(sortByUpdatedAt(data));
@@ -45,7 +74,7 @@ export function DashboardPage(): JSX.Element {
       })
       .catch((err: Error) => {
         if (alive) {
-          setError(err.message);
+          setError(textoDoProblema(err));
         }
       })
       .finally(() => {
@@ -56,24 +85,39 @@ export function DashboardPage(): JSX.Element {
     return () => {
       alive = false;
     };
+  }, [project]);
+
+  // With a project, creating waits for its blockers to be known.
+  const blocked = !!project && (!status || status.blockers.length > 0);
+
+  // A run takes a while to create: whoever left this screen meanwhile is not pulled back.
+  const onScreen = useRef(true);
+  useEffect(() => {
+    onScreen.current = true;
+    return () => {
+      onScreen.current = false;
+    };
   }, []);
 
   const handleCreateRun = () => {
     const story = newRunStory.trim();
     if (!story) {
-      setCreateError("Digite a descrição da story.");
+      setCreateError({ message: "Digite a descrição da story." });
       return;
     }
     setCreating(true);
-    setCreateError("");
-    createRun(story, newRunMode || undefined)
+    setCreateError(null);
+    createRun(story, newRunMode || undefined, ...projectArgs(project))
       .then((run) => {
+        if (!onScreen.current) {
+          return;
+        }
         setNewRunStory("");
         refreshRuns();
-        navigate(`/runs/${run.run_id}`);
+        navigate(`/runs/${run.run_id}${projectQuery(project)}`);
       })
       .catch((err: Error) => {
-        setCreateError(err.message);
+        setCreateError(err);
       })
       .finally(() => {
         setCreating(false);
@@ -87,10 +131,23 @@ export function DashboardPage(): JSX.Element {
 
   return (
     <main className="page">
-      <header>
-        <h1>Freeflow Runs</h1>
-        <p>Dashboard of workflow runs and approval gates.</p>
-      </header>
+      {project ? (
+        <header>
+          <nav className="links">
+            <Link to="/">Projetos</Link>
+            <Link to={`/config${projectQuery(project)}`}>Configuração</Link>
+          </nav>
+          <h1>Execuções de {projectName(project)}</h1>
+        </header>
+      ) : (
+        <header>
+          <h1>Freeflow Runs</h1>
+          <p>Dashboard of workflow runs and approval gates.</p>
+        </header>
+      )}
+
+      {statusError && <p className="error">{statusError}</p>}
+      {status && <ProjectSummary status={status} />}
 
       <section className="card">
         <h2>Iniciar nova run</h2>
@@ -116,15 +173,15 @@ export function DashboardPage(): JSX.Element {
           <option value="standard">Padrão: plano + proposta</option>
           <option value="premium">Caro: + diagnóstico e revisão</option>
         </select>
-        {createError && <p className="error">{createError}</p>}
+        {createError && <ProblemNotice problem={createError} />}
         <div style={{ display: "flex", gap: "0.5rem", marginTop: "0.5rem" }}>
           <button
             type="button"
             className="btn-primary"
             onClick={handleCreateRun}
-            disabled={creating}
+            disabled={creating || blocked}
           >
-            {creating ? "Criando…" : "Criar run"}
+            {creating ? "Criando…" : project ? "Criar execução" : "Criar run"}
           </button>
         </div>
       </section>
@@ -140,7 +197,7 @@ export function DashboardPage(): JSX.Element {
       </section>
 
       {loading && <p>Loading runs...</p>}
-      {error && <p className="error">{error}</p>}
+      {error && !statusError && <p className="error">{error}</p>}
 
       {!loading && !error && (
         <section className="card">
@@ -160,7 +217,7 @@ export function DashboardPage(): JSX.Element {
               {filtered.map((run) => (
                 <tr key={run.run_id}>
                   <td>
-                    <Link to={`/runs/${run.run_id}`}>{run.run_id}</Link>
+                    <Link to={`/runs/${run.run_id}${projectQuery(project)}`}>{run.run_id}</Link>
                   </td>
                   <td>
                     <StatusBadge status={run.status} />

@@ -3,9 +3,10 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
+from starlette.concurrency import run_in_threadpool
 
 from featureflow.artifacts import PATCH_FILENAME, create_run_artifacts
 from featureflow.config import (
@@ -14,9 +15,20 @@ from featureflow.config import (
     get_allowed_write_roots,
     get_project_root,
     load_config,
+    select_project,
 )
+from featureflow.errors import CodedError
 from featureflow.github_pr import PullRequestError, publish_pull_request
 from featureflow.ids import generate_run_id
+from featureflow.llm_settings import list_ollama_models, write_llm_settings
+from featureflow.projects import (
+    Project,
+    discover_projects,
+    find_project,
+    prepare_project,
+    project_status,
+    start_point_for_new_run,
+)
 from featureflow.storage import (
     GATE_FINAL,
     STATUS_APPROVED_PATCH,
@@ -30,19 +42,52 @@ from featureflow.storage import (
     init_run,
     read_run,
     reject_gate,
+    write_run,
 )
 from featureflow.telemetry import compute_metrics, write_metrics_json
 from featureflow.workflow.engine import advance_until_pause_or_end
 from featureflow.workflow.graph import NODE_NAMES, route_from_status
 from web.security import add_security
 
-app = FastAPI()
+
+def _check_run_id(request: Request) -> None:
+    """A run id is a folder name: on Windows a backslash or a drive would leave the runs folder."""
+    run_id = request.path_params.get("run_id")
+    if run_id is not None and (run_id in (".", "..") or any(char in run_id for char in "\\/:")):
+        raise HTTPException(status_code=404, detail="Run not found")
+
+
+async def _select_project(request: Request, project: str | None = None) -> None:
+    """``?project=<id>`` chooses the repository of this request.
+
+    ``async`` on purpose: what a sync dependency sets does not reach the endpoint.
+    """
+    select_project(None)  # nothing inherited from another request
+    if project is None:
+        return
+    request.state.project = await run_in_threadpool(find_project, project)
+    select_project(request.state.project.path)
+
+
+def _required_project(request: Request) -> Project:
+    project = getattr(request.state, "project", None)
+    if project is None:
+        raise CodedError("unknown_project", "The project query parameter is required", status=404)
+    return project
+
+
+app = FastAPI(dependencies=[Depends(_check_run_id), Depends(_select_project)])
 add_security(app)
 
 @app.exception_handler(ConfigNotFoundError)
 @app.exception_handler(RepoNotFoundError)
 def _setup_error(_request: Request, exc: Exception) -> JSONResponse:
     return JSONResponse(status_code=409, content={"detail": str(exc)})
+
+
+@app.exception_handler(CodedError)
+def _coded_error(_request: Request, exc: CodedError) -> JSONResponse:
+    return JSONResponse(status_code=exc.status, content={"detail": exc.detail, "code": exc.code, **exc.extras})
 
 
 ALLOWED_ARTIFACTS = {
@@ -64,6 +109,15 @@ class ApproveRequest(BaseModel):
 class CreateRunRequest(BaseModel):
     story: str
     mode: Literal["cheap", "standard", "premium"] | None = None
+
+
+class AiChoiceRequest(BaseModel):
+    provider: str
+    model: str
+
+
+class LlmSettingsRequest(AiChoiceRequest):
+    enabled: bool
 
 
 def _runs_dir() -> Path:
@@ -197,6 +251,36 @@ def _metrics_for_run(run_id: str, run_data: dict[str, Any], runs_dir: Path) -> d
     return metrics
 
 
+@app.get("/projects")
+def list_projects() -> list[dict[str, Any]]:
+    return [
+        {"id": p.id, "name": p.name, "has_python": p.has_python, "configured": p.configured}
+        for p in discover_projects()
+    ]
+
+
+@app.get("/projects/status")
+def get_project_status(project: Project = Depends(_required_project)) -> dict[str, Any]:
+    return project_status(project)
+
+
+@app.post("/projects/init")
+def init_project(payload: AiChoiceRequest, project: Project = Depends(_required_project)) -> dict[str, Any]:
+    prepare_project(project, payload.provider, payload.model)
+    return project_status(project)
+
+
+@app.put("/projects/llm")
+def set_project_llm(payload: LlmSettingsRequest, project: Project = Depends(_required_project)) -> dict[str, Any]:
+    write_llm_settings(project.path, enabled=payload.enabled, provider=payload.provider, model=payload.model)
+    return project_status(project)
+
+
+@app.get("/ollama/models")
+def get_ollama_models() -> dict[str, Any]:
+    return list_ollama_models()
+
+
 @app.get("/runs")
 def list_runs() -> list[dict]:
     runs_dir = _runs_dir()
@@ -222,12 +306,15 @@ def list_runs() -> list[dict]:
 
 
 @app.post("/runs")
-def create_run(payload: CreateRunRequest) -> dict[str, Any]:
+def create_run(payload: CreateRunRequest, request: Request) -> dict[str, Any]:
     """Start a new run (same as CLI: python -m cli.main run <story>)."""
     story = (payload.story or "").strip()
     if not story:
         raise HTTPException(status_code=422, detail="story is required and cannot be empty")
 
+    # The blockers only apply to a run created for a project chosen in the request.
+    project = getattr(request.state, "project", None)
+    start_point = start_point_for_new_run(project) if project else None
     runs_path, outputs_dir, allowed_roots = _runs_dir_from_config()
     run_id = generate_run_id()
 
@@ -235,10 +322,13 @@ def create_run(payload: CreateRunRequest) -> dict[str, Any]:
     if payload.mode:
         inputs["mode"] = payload.mode
     try:
-        init_run(run_id, inputs, outputs_dir, allowed_roots)
+        run_data = init_run(run_id, inputs, outputs_dir, allowed_roots)
     except FileExistsError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    if start_point:
+        run_data["start_point"] = start_point
+        write_run(run_id, outputs_dir, run_data, allowed_roots)
     create_run_artifacts(run_id, outputs_dir, allowed_roots)
     advance_until_pause_or_end(run_id)
 
