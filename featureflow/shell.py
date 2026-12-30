@@ -89,6 +89,16 @@ def run_command(
             "stderr": exc.stderr or f"Command timed out after {timeout_seconds}s",
             "timeout_seconds": timeout_seconds,
         }
+    except FileNotFoundError as exc:
+        record = {
+            "command": cmd,
+            "started_at": started_at,
+            "finished_at": utc_now_iso(),
+            "exit_code": 127,
+            "stdout": "",
+            "stderr": f"Command not found: {cmd[0]} ({exc})",
+            "timeout_seconds": timeout_seconds,
+        }
 
     if run_id is not None:
         append_command(run_id, outputs_dir, record, allowed_write_roots)

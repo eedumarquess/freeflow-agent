@@ -45,3 +45,7 @@ poetry.lock
 node_modules/
 ui/node_modules/
 ui/.vite/
+
+# Build incremental do TypeScript
+*.tsbuildinfo
+ui/.tsbuild/

@@ -4,7 +4,6 @@ from pathlib import Path
 from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
@@ -19,6 +18,7 @@ from featureflow.config import (
 from featureflow.github_pr import PullRequestError, publish_pull_request
 from featureflow.ids import generate_run_id
 from featureflow.storage import (
+    GATE_FINAL,
     STATUS_APPROVED_PATCH,
     STATUS_APPROVED_PLAN,
     STATUS_FAILED,
@@ -34,15 +34,10 @@ from featureflow.storage import (
 from featureflow.telemetry import compute_metrics, write_metrics_json
 from featureflow.workflow.engine import advance_until_pause_or_end
 from featureflow.workflow.graph import NODE_NAMES, route_from_status
+from web.security import add_security
 
 app = FastAPI()
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+add_security(app)
 
 @app.exception_handler(ConfigNotFoundError)
 @app.exception_handler(RepoNotFoundError)
@@ -291,6 +286,11 @@ def approve_run_gate(run_id: str, payload: ApproveRequest) -> dict[str, Any]:
         if "Cannot approve gate" in message or "Cannot decide gate" in message:
             raise HTTPException(status_code=409, detail=message) from exc
         raise HTTPException(status_code=422, detail=message) from exc
+
+    if payload.approved and payload.gate == GATE_FINAL:
+        # The approval leaves the run FINALIZED, which /next refuses: FINALIZE has to run here.
+        advance_until_pause_or_end(run_id)
+        run_data = read_run(run_id, str(runs_dir))
 
     return {"run": _normalize_run_payload(run_data), "note": payload.note, "decision": decision}
 

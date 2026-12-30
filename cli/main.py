@@ -18,9 +18,11 @@ from featureflow.config import (
     ConfigNotFoundError,
     RepoNotFoundError,
     cli_command,
+    get_allowed_commands,
     get_allowed_write_roots,
     get_project_root,
     get_target_repo,
+    get_tests_config,
     get_tool_root,
     load_config,
     set_repo_override,
@@ -58,6 +60,7 @@ from featureflow.storage import (
 )
 from featureflow.time_utils import utc_now_iso
 from featureflow.workflow.engine import advance_until_pause_or_end
+from featureflow.workflow.nodes import full_suite_command
 from featureflow.workflow.state import append_applied_diff
 
 app = typer.Typer(add_completion=False)
@@ -104,12 +107,13 @@ def _run_tests_for_run(
     outputs_dir: str,
     allowed_roots: list[str],
 ) -> dict:
-    allowed_commands = cfg["security"]["allowed_commands"]
+    allowed_commands = get_allowed_commands(cfg)
+    test_command = full_suite_command(allowed_commands, get_tests_config(cfg)["command"])
     transition_status(run_id, outputs_dir, STATUS_TESTS_RUNNING, allowed_roots)
 
     try:
         result = run_command(
-            ["pytest", "-q"],
+            test_command,
             allowed_commands,
             None,
             outputs_dir,
@@ -120,7 +124,7 @@ def _run_tests_for_run(
     except PermissionError as exc:
         now = utc_now_iso()
         result = {
-            "command": ["pytest", "-q"],
+            "command": test_command,
             "started_at": now,
             "finished_at": now,
             "exit_code": 1,

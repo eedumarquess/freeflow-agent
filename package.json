@@ -3,12 +3,14 @@
   "private": true,
   "description": "Freeflow — backend (Python) + UI (React/Vite)",
   "scripts": {
-    "test": "npm run test:backend && npm run test:frontend",
+    "test": "npm run test:backend && npm run test:frontend && npm run test:dev",
     "test:backend": "python -m pytest -q",
     "test:frontend": "npm run test --prefix ui",
+    "test:dev": "node --test scripts/dev.test.mjs",
     "build": "npm run build:frontend",
     "build:frontend": "npm run build --prefix ui",
-    "dev:api": "uvicorn web.api:app --reload",
+    "dev": "node scripts/dev.mjs",
+    "dev:api": "python -m uvicorn web.api:app --reload",
     "dev:ui": "npm run dev --prefix ui"
   }
 }
