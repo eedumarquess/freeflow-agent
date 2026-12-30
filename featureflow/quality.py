@@ -215,7 +215,8 @@ def run_quality_checks(
         if exit_code == 0:
             report.results.append(PluginResult(name, "passed", command=cmd, exit_code=0))
             continue
-        if _looks_not_installed(stderr):
+        # 127: run_command did not find the executable.
+        if exit_code == 127 or _looks_not_installed(stderr):
             report.results.append(
                 PluginResult(name, "skipped", command=cmd, exit_code=exit_code, reason=f"{name} is not installed.")
             )

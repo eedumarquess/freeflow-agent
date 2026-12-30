@@ -669,7 +669,7 @@ def apply_changes_node(data: dict[str, Any], ctx: NodeContext) -> dict[str, Any]
     return state.model_dump()
 
 
-def _full_suite_command(allowed_commands: list[list[str]], configured: list[str] | None) -> list[str]:
+def full_suite_command(allowed_commands: list[list[str]], configured: list[str] | None) -> list[str]:
     if configured and configured in allowed_commands:
         return list(configured)
     # Prefer cross-platform "python -m pytest -q" when allowed (Windows often lacks pytest on PATH)
@@ -697,7 +697,7 @@ def _select_test_command(
     allowed_prefixes: list[list[str]],
 ) -> tuple[list[str], SelectionResult]:
     tests_cfg = get_tests_config(ctx.cfg)
-    full_cmd = _full_suite_command(allowed_commands, tests_cfg["command"])
+    full_cmd = full_suite_command(allowed_commands, tests_cfg["command"])
     if tests_cfg["selection"] != "affected":
         return full_cmd, SelectionResult(mode="all", reason="Test selection disabled (tests.selection: all).")
 

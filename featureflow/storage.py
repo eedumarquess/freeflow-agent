@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, TypeVar
 
 from .config import get_project_root
 from .run_state import RunStatus, coerce_status, is_valid_transition
@@ -21,6 +22,11 @@ STATUS_TESTS_PASSED = RunStatus.TESTS_PASSED.value
 STATUS_WAITING_APPROVAL_FINAL = RunStatus.WAITING_APPROVAL_FINAL.value
 STATUS_FINALIZED = RunStatus.FINALIZED.value
 STATUS_FAILED = RunStatus.FAILED.value
+
+# Windows refuses to replace or read run.json while another handle is on it.
+_RETRY_ATTEMPTS = 20
+_RETRY_DELAY_SECONDS = 0.025
+_T = TypeVar("_T")
 
 GATE_PLAN = "plan"
 GATE_PATCH = "patch"
@@ -59,10 +65,20 @@ def ensure_run_dir(run_id: str, outputs_dir: str, allowed_roots: list[str] | Non
     return outputs_path
 
 
+def _retry_on_permission_error(operation: Callable[[], _T]) -> _T:
+    for _ in range(_RETRY_ATTEMPTS - 1):
+        try:
+            return operation()
+        except PermissionError:
+            time.sleep(_RETRY_DELAY_SECONDS)
+    return operation()
+
+
 def _atomic_write_json(path: Path, data: dict) -> None:
     tmp_path = path.with_suffix(path.suffix + ".tmp")
-    tmp_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    tmp_path.replace(path)
+    text = json.dumps(data, indent=2)
+    _retry_on_permission_error(lambda: tmp_path.write_text(text, encoding="utf-8"))
+    _retry_on_permission_error(lambda: tmp_path.replace(path))
 
 
 def init_run(run_id: str, inputs: dict, outputs_dir: str, allowed_roots: list[str] | None = None) -> dict:
@@ -96,7 +112,7 @@ def init_run(run_id: str, inputs: dict, outputs_dir: str, allowed_roots: list[st
 
 def read_run(run_id: str, outputs_dir: str) -> dict:
     run_path = Path(outputs_dir) / run_id / "run.json"
-    return json.loads(run_path.read_text(encoding="utf-8"))
+    return json.loads(_retry_on_permission_error(lambda: run_path.read_text(encoding="utf-8")))
 
 
 def write_run(run_id: str, outputs_dir: str, data: dict, allowed_roots: list[str] | None = None) -> None:
