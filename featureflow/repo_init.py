@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import yaml
@@ -14,7 +15,7 @@ CONFIG_FILENAME = "featureflow.yaml"
 _LOCAL_EXCLUDES = ("outputs/", CONFIG_FILENAME)
 
 
-def _git(repo: Path, *args: str) -> str:
+def git_output(repo: Path, *args: str) -> str:
     """Output of a read-only git command; "" when it fails or git is missing."""
     try:
         result = subprocess.run(
@@ -51,9 +52,27 @@ def detect_write_roots(repo: Path) -> list[str]:
     return found if "tests" in found else [*found, "tests"]
 
 
+def find_venv_python(repo: Path) -> Path | None:
+    """Interpreter of the virtualenv at the repository root (.venv, then venv), if there is one."""
+    relative = "Scripts/python.exe" if sys.platform == "win32" else "bin/python"
+    for name in (".venv", "venv"):
+        env = repo / name
+        python = env / relative
+        if (env / "pyvenv.cfg").is_file() and python.is_file():
+            return python
+    return None
+
+
+def venv_has_pytest(python: Path) -> bool:
+    """Whether that interpreter's virtualenv has pytest installed (the link is not followed)."""
+    site_packages = "Lib/site-packages" if sys.platform == "win32" else "lib/python*/site-packages"
+    env = python.parent.parent
+    return any((folder / "pytest" / "__init__.py").is_file() for folder in env.glob(site_packages))
+
+
 def _exclude_locally(repo: Path) -> None:
     """Keep freeflow's files out of the target's git status without touching .gitignore."""
-    git_path = _git(repo, "rev-parse", "--git-path", "info/exclude")
+    git_path = git_output(repo, "rev-parse", "--git-path", "info/exclude")
     if not git_path:
         return
     exclude = repo / git_path
@@ -72,9 +91,16 @@ def init_target_repo(repo: Path, example_path: Path) -> list[str] | None:
     cfg = yaml.safe_load(example_path.read_text(encoding="utf-8"))
     write_roots = detect_write_roots(repo)
     cfg["security"]["allowed_write_roots"] = write_roots
-    branch = _git(repo, "symbolic-ref", "--short", "-q", "HEAD")  # empty when HEAD is detached
+    branch = git_output(repo, "symbolic-ref", "--short", "-q", "HEAD")  # empty when HEAD is detached
     if branch:
         cfg["project"]["base_branch"] = branch
+    python = find_venv_python(repo)
+    if python is not None:
+        command = [str(python), "-m", "pytest", "-q"]
+        cfg.setdefault("tests", {})["command"] = command
+        # Copies: one shared list would be written as YAML anchors and aliases.
+        cfg["security"].setdefault("allowed_commands", []).append(list(command))
+        cfg["security"].setdefault("allowed_command_prefixes", []).append(list(command))
 
     _exclude_locally(repo)
     (repo / "outputs" / "runs").mkdir(parents=True, exist_ok=True)

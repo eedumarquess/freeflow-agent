@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import os
 from pathlib import Path
 from typing import Any
 
@@ -49,8 +48,7 @@ def _append_run_event(event: dict) -> None:
 
 
 def _load_cfg() -> dict:
-    override = os.environ.get("FEATUREFLOW_CONFIG_PATH")
-    return load_config(override)
+    return load_config()
 
 
 def limits_from_cfg(cfg: dict) -> tuple[int, int, int]:

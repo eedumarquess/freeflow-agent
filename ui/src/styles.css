@@ -73,12 +73,14 @@ td {
 }
 
 input,
+select,
 textarea,
 button {
   font: inherit;
 }
 
 input,
+select,
 textarea {
   width: 100%;
   border: 1px solid #c3ccdb;
@@ -296,6 +298,70 @@ button.danger {
 
 .error {
   color: #a12029;
+}
+
+.warning {
+  background: #fff2d9;
+  border-radius: 8px;
+  padding: 8px 10px;
+}
+
+.muted {
+  color: #6b7280;
+  font-size: 0.85rem;
+}
+
+.links {
+  display: flex;
+  gap: 14px;
+}
+
+.path {
+  word-break: break-all;
+}
+
+.form {
+  display: grid;
+  gap: 10px;
+}
+
+.form h2,
+.form p {
+  margin: 0;
+}
+
+.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.checkbox input {
+  width: auto;
+  margin: 0;
+}
+
+.project-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.project-list li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 12px;
+  border-bottom: 1px solid #e4e9f0;
+  padding: 8px 0;
+}
+
+.project-list li:last-child {
+  border-bottom: none;
+}
+
+.project-list li[aria-disabled="true"] {
+  color: #9ca3af;
 }
 
 .success {

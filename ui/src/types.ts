@@ -83,6 +83,44 @@ export interface PullRequestInfo {
   created_at?: string;
 }
 
+export interface Project {
+  id: string;
+  name: string;
+  has_python: boolean;
+  configured: boolean;
+}
+
+export interface AiChoice {
+  provider: string;
+  model: string;
+}
+
+export interface LlmSettings extends AiChoice {
+  enabled: boolean;
+}
+
+export interface Blocker {
+  code: string;
+  message: string;
+  files?: string[];
+}
+
+export interface ProjectStatus {
+  id: string;
+  branch: string | null;
+  write_roots: string[];
+  test_command: string[] | null;
+  llm: (LlmSettings & { has_api_key: boolean }) | null;
+  github_enabled: boolean;
+  blockers: Blocker[];
+  test_env_warning?: "pytest_missing";
+}
+
+export interface OllamaModels {
+  running: boolean;
+  models: string[];
+}
+
 export interface GraphNode {
   id: string;
   status: GraphNodeState;

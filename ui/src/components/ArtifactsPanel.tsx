@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
 
 import { getArtifact } from "../lib/api";
+import { projectArgs } from "../lib/project";
 
 const ARTIFACTS = [
   "change-request.md",
@@ -13,9 +14,10 @@ const ARTIFACTS = [
 
 interface ArtifactsPanelProps {
   runId: string;
+  project: string | null;
 }
 
-export function ArtifactsPanel({ runId }: ArtifactsPanelProps): JSX.Element {
+export function ArtifactsPanel({ runId, project }: ArtifactsPanelProps): JSX.Element {
   const [selected, setSelected] = useState<string>(ARTIFACTS[0]);
   const [content, setContent] = useState<string>("");
   const [error, setError] = useState<string>("");
@@ -25,7 +27,7 @@ export function ArtifactsPanel({ runId }: ArtifactsPanelProps): JSX.Element {
     let alive = true;
     setLoading(true);
     setError("");
-    getArtifact(runId, selected)
+    getArtifact(runId, selected, ...projectArgs(project))
       .then((text) => {
         if (alive) {
           setContent(text);
@@ -45,7 +47,7 @@ export function ArtifactsPanel({ runId }: ArtifactsPanelProps): JSX.Element {
     return () => {
       alive = false;
     };
-  }, [runId, selected]);
+  }, [runId, project, selected]);
 
   return (
     <section className="card">
