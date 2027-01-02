@@ -1,5 +1,7 @@
 import type {
+  Activity,
   AiChoice,
+  ChangeRequestFields,
   Gate,
   LlmSettings,
   OllamaModels,
@@ -12,8 +14,10 @@ import type {
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL ?? "http://127.0.0.1:8000";
 
-function endpoint(path: string, project?: string): string {
-  const query = project ? `?project=${encodeURIComponent(project)}` : "";
+/** `background` only applies with a project: without one the calls stay synchronous. */
+function endpoint(path: string, project?: string, background = false): string {
+  const extra = background ? "&background=true" : "";
+  const query = project ? `?project=${encodeURIComponent(project)}${extra}` : "";
   return `${API_BASE}${path}${query}`;
 }
 
@@ -74,7 +78,7 @@ export type LlmMode = "cheap" | "standard" | "premium";
 
 export async function createRun(story: string, mode?: LlmMode, project?: string): Promise<RunData> {
   const payload = mode ? { story: story.trim(), mode } : { story: story.trim() };
-  const response = await fetch(endpoint("/runs", project), jsonBody("POST", payload));
+  const response = await fetch(endpoint("/runs", project, true), jsonBody("POST", payload));
   const body = await parseResponse<{ run: RunData }>(response);
   return body.run;
 }
@@ -101,15 +105,34 @@ export async function decideGate(
   note: string,
   project?: string,
 ): Promise<{ run: RunData; decision: "approved" | "rejected"; note?: string }> {
-  const url = endpoint(`/runs/${runId}/approve`, project);
+  const url = endpoint(`/runs/${runId}/approve`, project, approved);
   const response = await fetch(url, jsonBody("POST", { gate, approved, note }));
   return parseResponse<{ run: RunData; decision: "approved" | "rejected"; note?: string }>(response);
 }
 
 export async function runNext(runId: string, project?: string): Promise<RunData> {
-  const response = await fetch(endpoint(`/runs/${runId}/next`, project), { method: "POST" });
+  const response = await fetch(endpoint(`/runs/${runId}/next`, project, true), { method: "POST" });
   const body = await parseResponse<{ run: RunData }>(response);
   return body.run;
+}
+
+export async function getActivity(runId: string, project?: string): Promise<Activity> {
+  const response = await fetch(endpoint(`/runs/${runId}/activity`, project));
+  return parseResponse<Activity>(response);
+}
+
+export async function getChangeRequest(runId: string, project?: string): Promise<ChangeRequestFields> {
+  const response = await fetch(endpoint(`/runs/${runId}/change-request`, project));
+  return parseResponse<ChangeRequestFields>(response);
+}
+
+export async function saveChangeRequest(
+  runId: string,
+  fields: ChangeRequestFields,
+  project?: string,
+): Promise<ChangeRequestFields> {
+  const response = await fetch(endpoint(`/runs/${runId}/change-request`, project), jsonBody("PUT", fields));
+  return parseResponse<ChangeRequestFields>(response);
 }
 
 export async function createPullRequest(runId: string, project?: string): Promise<RunData> {

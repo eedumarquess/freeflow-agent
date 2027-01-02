@@ -15,10 +15,15 @@ const ARTIFACTS = [
 interface ArtifactsPanelProps {
   runId: string;
   project: string | null;
+  /** Changes when the run is read again, so the artifact is read again too. */
+  revision: number;
+  /** An artifact already shown elsewhere on the screen: it stays listed, but is not opened first. */
+  shownElsewhere?: string;
 }
 
-export function ArtifactsPanel({ runId, project }: ArtifactsPanelProps): JSX.Element {
-  const [selected, setSelected] = useState<string>(ARTIFACTS[0]);
+export function ArtifactsPanel({ runId, project, revision, shownElsewhere }: ArtifactsPanelProps): JSX.Element {
+  const [choice, setSelected] = useState<string | null>(null);
+  const selected = choice ?? ARTIFACTS.find((name) => name !== shownElsewhere) ?? ARTIFACTS[0];
   const [content, setContent] = useState<string>("");
   const [error, setError] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(false);
@@ -47,7 +52,7 @@ export function ArtifactsPanel({ runId, project }: ArtifactsPanelProps): JSX.Ele
     return () => {
       alive = false;
     };
-  }, [runId, project, selected]);
+  }, [runId, project, selected, revision]);
 
   return (
     <section className="card">

@@ -17,6 +17,8 @@ Hard requirements:
   - `## Out of scope`
   - `## Definition of done` (or `## Done criteria`)
   - `## Risks`
+- Write the content of both documents in Brazilian Portuguese (pt-BR).
+- Keep the section titles (the `##` headings) exactly as written here, in English.
 - Keep scope realistic and grounded in provided repo context.
 - Do not invent files that clearly do not exist.
 

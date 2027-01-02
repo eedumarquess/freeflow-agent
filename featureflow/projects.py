@@ -71,9 +71,19 @@ def discover_projects() -> list[Project]:
     return sorted(found, key=lambda project: project.id)
 
 
+# (projects folder, id) -> project already discovered: walking the folder takes most of a
+# request, and the UI sends one every couple of seconds while work is running.
+_discovered: dict[tuple[Path, str], Project] = {}
+
+
 def find_project(project_id: str) -> Project:
     """The id is looked up in the discovered list: a path is never built from it."""
+    base = get_projects_dir()
+    known = _discovered.get((base, project_id))
+    if known is not None and (known.path / ".git").exists():
+        return known
     for project in discover_projects():
+        _discovered[(base, project.id)] = project
         if project.id == project_id:
             return project
     raise CodedError("unknown_project", f"Unknown project: {project_id}", status=404)

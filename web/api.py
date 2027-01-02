@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 from starlette.concurrency import run_in_threadpool
 
 from featureflow.artifacts import PATCH_FILENAME, create_run_artifacts
+from featureflow.change_request import normalize_value, read_fields, replace_fields
 from featureflow.config import (
     ConfigNotFoundError,
     RepoNotFoundError,
@@ -17,6 +19,7 @@ from featureflow.config import (
     load_config,
     select_project,
 )
+from featureflow.contracts import validate_change_request_text
 from featureflow.errors import CodedError
 from featureflow.github_pr import PullRequestError, publish_pull_request
 from featureflow.ids import generate_run_id
@@ -42,11 +45,13 @@ from featureflow.storage import (
     init_run,
     read_run,
     reject_gate,
+    validate_write_path,
     write_run,
 )
 from featureflow.telemetry import compute_metrics, write_metrics_json
 from featureflow.workflow.engine import advance_until_pause_or_end
 from featureflow.workflow.graph import NODE_NAMES, route_from_status
+from web.jobs import JobRunner
 from web.security import add_security
 
 
@@ -78,6 +83,8 @@ def _required_project(request: Request) -> Project:
 
 app = FastAPI(dependencies=[Depends(_check_run_id), Depends(_select_project)])
 add_security(app)
+jobs = JobRunner()
+
 
 @app.exception_handler(ConfigNotFoundError)
 @app.exception_handler(RepoNotFoundError)
@@ -109,6 +116,14 @@ class ApproveRequest(BaseModel):
 class CreateRunRequest(BaseModel):
     story: str
     mode: Literal["cheap", "standard", "premium"] | None = None
+
+
+class ChangeRequestFields(BaseModel):
+    objective: str
+    scope: str
+    out_of_scope: str
+    definition_of_done: str
+    risks: str
 
 
 class AiChoiceRequest(BaseModel):
@@ -266,14 +281,16 @@ def get_project_status(project: Project = Depends(_required_project)) -> dict[st
 
 @app.post("/projects/init")
 def init_project(payload: AiChoiceRequest, project: Project = Depends(_required_project)) -> dict[str, Any]:
-    prepare_project(project, payload.provider, payload.model)
-    return project_status(project)
+    with jobs.hold(project.path):
+        prepare_project(project, payload.provider, payload.model)
+        return project_status(project)
 
 
 @app.put("/projects/llm")
 def set_project_llm(payload: LlmSettingsRequest, project: Project = Depends(_required_project)) -> dict[str, Any]:
-    write_llm_settings(project.path, enabled=payload.enabled, provider=payload.provider, model=payload.model)
-    return project_status(project)
+    with jobs.hold(project.path):
+        write_llm_settings(project.path, enabled=payload.enabled, provider=payload.provider, model=payload.model)
+        return project_status(project)
 
 
 @app.get("/ollama/models")
@@ -305,22 +322,18 @@ def list_runs() -> list[dict]:
     return items
 
 
-@app.post("/runs")
-def create_run(payload: CreateRunRequest, request: Request) -> dict[str, Any]:
-    """Start a new run (same as CLI: python -m cli.main run <story>)."""
-    story = (payload.story or "").strip()
-    if not story:
-        raise HTTPException(status_code=422, detail="story is required and cannot be empty")
+def _advance_in_background(run_id: str) -> Callable[[Callable[[str], None]], None]:
+    def _work(on_node: Callable[[str], None]) -> None:
+        advance_until_pause_or_end(run_id, on_node=on_node)
 
+    return _work
+
+
+def _new_run(run_id: str, inputs: dict[str, str], project: Project | None) -> Path:
+    """Checks the blockers and writes the run and its artifacts; returns the runs folder."""
     # The blockers only apply to a run created for a project chosen in the request.
-    project = getattr(request.state, "project", None)
     start_point = start_point_for_new_run(project) if project else None
     runs_path, outputs_dir, allowed_roots = _runs_dir_from_config()
-    run_id = generate_run_id()
-
-    inputs: dict[str, str] = {"story": story}
-    if payload.mode:
-        inputs["mode"] = payload.mode
     try:
         run_data = init_run(run_id, inputs, outputs_dir, allowed_roots)
     except FileExistsError as exc:
@@ -330,13 +343,52 @@ def create_run(payload: CreateRunRequest, request: Request) -> dict[str, Any]:
         run_data["start_point"] = start_point
         write_run(run_id, outputs_dir, run_data, allowed_roots)
     create_run_artifacts(run_id, outputs_dir, allowed_roots)
-    advance_until_pause_or_end(run_id)
+    return runs_path
 
-    run_data = read_run(run_id, outputs_dir)
+
+def _run_with_metrics(run_id: str, runs_dir: Path) -> dict[str, Any]:
+    run_data = read_run(run_id, str(runs_dir))
     normalized = _normalize_run_payload(run_data)
-    metrics = _metrics_for_run(run_id, run_data, runs_path)
+    metrics = _metrics_for_run(run_id, run_data, runs_dir)
     normalized["metrics_summary"] = metrics.get("summary", {})
     return {"run": normalized}
+
+
+@app.post("/runs")
+def create_run(
+    payload: CreateRunRequest, request: Request, response: Response, background: bool = False
+) -> dict[str, Any]:
+    """Start a new run (same as CLI: python -m cli.main run <story>)."""
+    story = (payload.story or "").strip()
+    if not story:
+        raise HTTPException(status_code=422, detail="story is required and cannot be empty")
+
+    inputs: dict[str, str] = {"story": story}
+    if payload.mode:
+        inputs["mode"] = payload.mode
+    project = getattr(request.state, "project", None)
+    run_id = generate_run_id()
+
+    if background:
+        response.status_code = 202
+        return jobs.start(
+            get_project_root(),
+            run_id,
+            lambda: _run_with_metrics(run_id, _new_run(run_id, inputs, project)),
+            _advance_in_background(run_id),
+        )
+
+    with jobs.hold(get_project_root(), run_id):
+        runs_dir = _new_run(run_id, inputs, project)
+        advance_until_pause_or_end(run_id)
+        return _run_with_metrics(run_id, runs_dir)
+
+
+def _read_run_or_404(run_id: str, runs_dir: Path) -> dict[str, Any]:
+    try:
+        return read_run(run_id, str(runs_dir))
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Run not found") from exc
 
 
 @app.get("/runs/{run_id}")
@@ -348,27 +400,12 @@ def get_run(run_id: str) -> dict:
         raise HTTPException(status_code=404, detail="Run not found") from exc
 
 
-@app.post("/runs/{run_id}/approve")
-def approve_run_gate(run_id: str, payload: ApproveRequest) -> dict[str, Any]:
-    runs_dir = _runs_dir()
-    try:
-        read_run(run_id, str(runs_dir))
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Run not found") from exc
-
+def _decide_gate(run_id: str, runs_dir: Path, payload: ApproveRequest) -> dict[str, Any]:
+    """Records the decision on the pending gate and returns the run."""
     try:
         if payload.approved:
-            run_data = approve_gate(run_id, str(runs_dir), payload.gate, approver="web")
-            decision = "approved"
-        else:
-            run_data = reject_gate(
-                run_id,
-                str(runs_dir),
-                payload.gate,
-                approver="web",
-                note=payload.note,
-            )
-            decision = "rejected"
+            return approve_gate(run_id, str(runs_dir), payload.gate, approver="web")
+        return reject_gate(run_id, str(runs_dir), payload.gate, approver="web", note=payload.note)
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail="Run not found") from exc
     except ValueError as exc:
@@ -377,23 +414,42 @@ def approve_run_gate(run_id: str, payload: ApproveRequest) -> dict[str, Any]:
             raise HTTPException(status_code=409, detail=message) from exc
         raise HTTPException(status_code=422, detail=message) from exc
 
-    if payload.approved and payload.gate == GATE_FINAL:
-        # The approval leaves the run FINALIZED, which /next refuses: FINALIZE has to run here.
-        advance_until_pause_or_end(run_id)
-        run_data = read_run(run_id, str(runs_dir))
 
+def _decision_payload(run_data: dict[str, Any], payload: ApproveRequest) -> dict[str, Any]:
+    decision = "approved" if payload.approved else "rejected"
     return {"run": _normalize_run_payload(run_data), "note": payload.note, "decision": decision}
 
 
-@app.post("/runs/{run_id}/next")
-def run_next(run_id: str) -> dict[str, Any]:
-    """Advance the run via the workflow graph until the next pause or terminal status."""
-    runs_dir = _runs_dir()
-    try:
-        run_data = read_run(run_id, str(runs_dir))
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Run not found") from exc
+@app.post("/runs/{run_id}/approve")
+def approve_run_gate(
+    run_id: str, payload: ApproveRequest, response: Response, background: bool = False
+) -> dict[str, Any]:
+    # Rejecting has nothing left to run, so it never goes to the background.
+    if background and payload.approved:
 
+        def _approve() -> dict[str, Any]:
+            # Loads the config first: an invalid one must fail before the gate is approved.
+            runs_dir = _runs_dir_from_config()[0]
+            return _decision_payload(_decide_gate(run_id, runs_dir, payload), payload)
+
+        response.status_code = 202
+        return jobs.start(get_project_root(), run_id, _approve, _advance_in_background(run_id))
+
+    with jobs.hold(get_project_root(), run_id):
+        runs_dir = _runs_dir()
+        run_data = _decide_gate(run_id, runs_dir, payload)
+
+        if payload.approved and payload.gate == GATE_FINAL:
+            # The approval leaves the run FINALIZED, which /next refuses: FINALIZE has to run here.
+            advance_until_pause_or_end(run_id)
+            run_data = read_run(run_id, str(runs_dir))
+
+        return _decision_payload(run_data, payload)
+
+
+def _resumable_run(run_id: str, runs_dir: Path) -> dict[str, Any]:
+    """The run, refusing the ones ``next`` cannot advance."""
+    run_data = _read_run_or_404(run_id, runs_dir)
     status = str(run_data.get("status", ""))
     if status in (
         STATUS_WAITING_APPROVAL_PLAN,
@@ -409,25 +465,91 @@ def run_next(run_id: str) -> dict[str, Any]:
             status_code=409,
             detail="No next step (run is failed or finalized).",
         ) from None
+    return run_data
 
-    advance_until_pause_or_end(run_id)
-    merged = read_run(run_id, str(runs_dir))
-    return {"run": _normalize_run_payload(merged)}
+
+@app.post("/runs/{run_id}/next")
+def run_next(run_id: str, response: Response, background: bool = False) -> dict[str, Any]:
+    """Advance the run via the workflow graph until the next pause or terminal status."""
+    if background:
+
+        def _check() -> dict[str, Any]:
+            runs_dir = _runs_dir_from_config()[0]
+            return {"run": _normalize_run_payload(_resumable_run(run_id, runs_dir))}
+
+        response.status_code = 202
+        return jobs.start(get_project_root(), run_id, _check, _advance_in_background(run_id))
+
+    with jobs.hold(get_project_root(), run_id):
+        runs_dir = _runs_dir()
+        _resumable_run(run_id, runs_dir)
+        advance_until_pause_or_end(run_id)
+        merged = read_run(run_id, str(runs_dir))
+        return {"run": _normalize_run_payload(merged)}
+
+
+@app.get("/runs/{run_id}/activity")
+def get_run_activity(run_id: str) -> dict[str, Any]:
+    """The step being run, from memory only: run.json may be in the middle of a write."""
+    return jobs.activity(get_project_root(), run_id)
+
+
+def _read_change_request(run_id: str, runs_dir: Path) -> tuple[Path, str]:
+    path = runs_dir / run_id / "change-request.md"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Artifact not found")
+    # "-sig": an editor's byte order mark would hide a section title on the first line.
+    return path, path.read_text(encoding="utf-8-sig")
+
+
+@app.get("/runs/{run_id}/change-request")
+def get_change_request(run_id: str) -> dict[str, str]:
+    runs_dir = _runs_dir()
+    _read_run_or_404(run_id, runs_dir)
+    return read_fields(_read_change_request(run_id, runs_dir)[1])
+
+
+@app.put("/runs/{run_id}/change-request")
+def put_change_request(run_id: str, payload: ChangeRequestFields) -> dict[str, str]:
+    """Edit the plan before it is approved; nothing is written unless it keeps the contract."""
+    with jobs.hold(get_project_root(), run_id):
+        runs_path, outputs_dir, allowed_roots = _runs_dir_from_config()
+        run_data = _read_run_or_404(run_id, runs_path)
+        if run_data.get("status") != STATUS_WAITING_APPROVAL_PLAN:
+            raise CodedError("wrong_status", "The plan can only be edited while it waits for approval")
+
+        path, current = _read_change_request(run_id, runs_path)
+        fields = {name: normalize_value(value) for name, value in payload.model_dump().items()}
+        text = replace_fields(current, fields)
+        _, problems = validate_change_request_text(text)
+        saved = read_fields(text)
+        problems += [
+            f"The text of {name} has a line that reads as a title (starting with '#', or like 'Scope:')"
+            for name in fields
+            if saved[name] != fields[name]
+        ]
+        if problems:
+            raise CodedError("invalid_change_request", "The plan is not valid", status=422, problems=problems)
+
+        validate_write_path(path, allowed_roots)
+        path.write_text(text, encoding="utf-8")
+        plan = run_data.get("plan")
+        run_data["plan"] = {**(plan if isinstance(plan, dict) else {}), "change_request_md": text}
+        write_run(run_id, outputs_dir, run_data, allowed_roots)
+        return saved
 
 
 @app.post("/runs/{run_id}/pr")
 def create_pull_request(run_id: str) -> dict[str, Any]:
     """Publish a FINALIZED run as a branch + GitHub PR (same as CLI: python -m cli.main pr)."""
-    runs_path, outputs_dir, allowed_roots = _runs_dir_from_config()
-    try:
-        read_run(run_id, outputs_dir)
-    except FileNotFoundError as exc:
-        raise HTTPException(status_code=404, detail="Run not found") from exc
-    try:
-        pr = publish_pull_request(run_id, load_config(), get_project_root(), outputs_dir, allowed_roots)
-    except PullRequestError as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    return {"pr": pr, "run": _normalize_run_payload(read_run(run_id, outputs_dir))}
+    with jobs.hold(get_project_root(), run_id):
+        runs_path, outputs_dir, allowed_roots = _runs_dir_from_config()
+        _read_run_or_404(run_id, runs_path)
+        try:
+            pr = publish_pull_request(run_id, load_config(), get_project_root(), outputs_dir, allowed_roots)
+        except PullRequestError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"pr": pr, "run": _normalize_run_payload(read_run(run_id, outputs_dir))}
 
 
 @app.get("/runs/{run_id}/graph")
