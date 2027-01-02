@@ -68,6 +68,7 @@ class NodeContext:
     repo_root: Path
     outputs_dir: str
     allowed_roots: list[str]
+    on_node: Callable[[str], None] | None = None  # told the step that is about to run
 
 
 def _run_dir(state: RunGraphState) -> Path:
@@ -1075,6 +1076,11 @@ def _instrument_node_handler(
         status_before = str(data.get("status", ""))
         started_at = utc_now_iso()
         started_monotonic = time.perf_counter()
+        if ctx.on_node is not None:
+            try:
+                ctx.on_node(node_name)
+            except Exception:  # showing progress must not stop the run
+                pass
         try:
             out = handler(data)
         except Exception:

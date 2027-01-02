@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 from featureflow.config import get_allowed_write_roots, get_project_root, load_config
@@ -14,6 +15,7 @@ def advance_until_pause_or_end(
     run_id: str,
     cfg: dict | None = None,
     root: Path | None = None,
+    on_node: Callable[[str], None] | None = None,
 ) -> RunGraphState:
     config = cfg or load_config()
     repo_root = root or get_project_root()
@@ -28,6 +30,7 @@ def advance_until_pause_or_end(
         repo_root=repo_root,
         outputs_dir=outputs_dir,
         allowed_roots=allowed_roots,
+        on_node=on_node,
     )
     graph = build_graph(ctx)
     out = graph.invoke(state.model_dump())

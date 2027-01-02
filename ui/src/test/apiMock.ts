@@ -18,6 +18,9 @@ export function mockedApi(actual: object): object {
     "runNext",
     "createPullRequest",
     "getArtifact",
+    "getActivity",
+    "getChangeRequest",
+    "saveChangeRequest",
   ];
   return { ...actual, ...Object.fromEntries(names.map((name) => [name, vi.fn()])) };
 }

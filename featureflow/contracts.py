@@ -15,7 +15,7 @@ _SECTION_ALIASES = {
     "risks": ("risks", "risk"),
 }
 
-_SECTION_TITLES = {
+SECTION_TITLES = {
     "objective": "Objective",
     "scope": "Scope",
     "out_of_scope": "Out of scope",
@@ -36,7 +36,7 @@ def _match_section(label: str) -> str | None:
     return None
 
 
-def _extract_section_start(line: str) -> tuple[str | None, str]:
+def extract_section_start(line: str) -> tuple[str | None, str]:
     stripped = line.strip()
     if not stripped:
         return None, ""
@@ -69,31 +69,39 @@ def _has_meaningful_content(lines: list[str]) -> bool:
     return any(not _is_placeholder_line(line) for line in non_empty)
 
 
-def validate_change_request(path: str | Path) -> tuple[bool, list[str]]:
+def _size_issues(size: int) -> list[str]:
     issues: list[str] = []
-    file_path = Path(path)
-
-    if not file_path.exists():
-        return False, [f"File not found: {file_path}"]
-
-    size = file_path.stat().st_size
     if size == 0:
         issues.append("File is empty")
     if size > MAX_CHANGE_REQUEST_BYTES:
         issues.append(
             f"File is too large: {size} bytes (max {MAX_CHANGE_REQUEST_BYTES} bytes)"
         )
+    return issues
 
+
+def validate_change_request(path: str | Path) -> tuple[bool, list[str]]:
+    file_path = Path(path)
+
+    if not file_path.exists():
+        return False, [f"File not found: {file_path}"]
+
+    size = file_path.stat().st_size
     try:
         content = file_path.read_text(encoding="utf-8")
     except UnicodeDecodeError:
-        issues.append("File must be valid UTF-8 text")
-        return False, issues
+        return False, [*_size_issues(size), "File must be valid UTF-8 text"]
+    return validate_change_request_text(content, size=size)
+
+
+def validate_change_request_text(content: str, size: int | None = None) -> tuple[bool, list[str]]:
+    """The contract applied to a text; ``size`` is the file's when the text was read from one."""
+    issues = _size_issues(len(content.encode("utf-8")) if size is None else size)
 
     sections: dict[str, list[str]] = {}
     current_section: str | None = None
     for line in content.splitlines():
-        section_start, inline_content = _extract_section_start(line)
+        section_start, inline_content = extract_section_start(line)
         if section_start is not None:
             current_section = section_start
             sections.setdefault(section_start, [])
@@ -104,13 +112,13 @@ def validate_change_request(path: str | Path) -> tuple[bool, list[str]]:
         if current_section is not None:
             sections[current_section].append(line)
 
-    for section in _SECTION_TITLES:
+    for section in SECTION_TITLES:
         if section not in sections:
-            issues.append(f"Missing required section: {_SECTION_TITLES[section]}")
+            issues.append(f"Missing required section: {SECTION_TITLES[section]}")
             continue
         if not _has_meaningful_content(sections[section]):
             issues.append(
-                f"Section has empty or placeholder content: {_SECTION_TITLES[section]}"
+                f"Section has empty or placeholder content: {SECTION_TITLES[section]}"
             )
 
     return len(issues) == 0, issues

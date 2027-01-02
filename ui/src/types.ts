@@ -72,6 +72,24 @@ export interface RunData {
   metrics_summary?: Partial<RunMetricsSummary>;
   pr?: PullRequestInfo;
   pr_error?: string;
+  test_results?: { exit_code: number; stdout: string; stderr: string } | null;
+}
+
+/** What GET /runs/{id}/activity answers about the background work of a run. */
+export interface Activity {
+  running: boolean;
+  node: string | null;
+  node_started_at: string | null;
+  started_at: string | null;
+  error: string | null;
+}
+
+export interface ChangeRequestFields {
+  objective: string;
+  scope: string;
+  out_of_scope: string;
+  definition_of_done: string;
+  risks: string;
 }
 
 export interface PullRequestInfo {

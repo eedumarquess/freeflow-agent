@@ -1,4 +1,23 @@
-// Portuguese messages for what the API identifies by `code`.
+// Portuguese names of the workflow steps and messages for what the API identifies by `code`.
+
+const ETAPAS: Record<string, string> = {
+  LOAD_CONTEXT: "Carregando o contexto",
+  PLAN: "Planejando",
+  PROPOSE_CHANGES: "Propondo as mudanças",
+  AWAIT_APPROVAL: "Aguardando aprovação",
+  APPLY_CHANGES: "Aplicando as mudanças",
+  RUN_TESTS: "Rodando os testes",
+  DIAGNOSE: "Diagnosticando a falha",
+  FIX_LOOP: "Corrigindo",
+  QUALITY_CHECKS: "Verificando a qualidade",
+  REGRESSION_RISK: "Avaliando o risco de regressão",
+  REVIEW: "Revisando",
+  FINALIZE: "Finalizando",
+};
+
+export function nomeDaEtapa(node: string | null): string {
+  return node ? (ETAPAS[node] ?? node) : "Começando…";
+}
 
 const POR_CODIGO: Record<string, string> = {
   not_configured: "O projeto ainda não foi preparado. Abra a configuração.",
@@ -12,6 +31,8 @@ const POR_CODIGO: Record<string, string> = {
   already_configured: "O projeto já tem um featureflow.yaml. Recarregue a página.",
   config_not_editable:
     "Não foi possível alterar a seção llm do featureflow.yaml com segurança. Edite o arquivo à mão.",
+  wrong_status: "A execução não está mais nesta etapa. Recarregue a página.",
+  invalid_change_request: "O plano não foi salvo. Corrija:",
 };
 
 export interface Problema {
@@ -19,10 +40,18 @@ export interface Problema {
   message: string;
   fields?: string[];
   files?: string[];
+  problems?: string[];
+  /** Who is working, in job_running. */
+  run_id?: string;
+  project?: string | null;
 }
 
 /** An unknown code keeps the original message. */
-export function textoDoProblema({ code, message, fields }: Problema): string {
+export function textoDoProblema({ code, message, fields, run_id, project }: Problema): string {
+  if (code === "job_running" && run_id) {
+    const onde = project ? ` do projeto ${project}` : "";
+    return `Há um trabalho em andamento na execução ${run_id}${onde}. Espere terminar.`;
+  }
   if (code === "provider_settings_conflict" && fields) {
     return `Para trocar de provedor, apague antes estes campos da seção llm do featureflow.yaml: ${fields.join(", ")}.`;
   }

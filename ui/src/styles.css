@@ -296,6 +296,17 @@ button.danger {
   white-space: nowrap;
 }
 
+.output {
+  max-height: 320px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  background: #f1f5f9;
+  border: 1px solid #e2e8f0;
+  border-radius: 6px;
+  padding: 8px 10px;
+}
+
 .error {
   color: #a12029;
 }
